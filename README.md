@@ -49,6 +49,10 @@ see [Unknown, not absent](docs/unknown-not-absent.md).
   the debugger's scope — measured: `!analyze -v` discards a frame or `.ecxr` context the caller
   had selected — without the session ending up somewhere else. A `Scope` carries the target it
   was read from and is refused rather than applied to a later one.
+- **Process/thread context save/restore** (`debugger_context`, `set_debugger_context`,
+  `debugger_context_guard`) for temporarily selecting another process or thread without leaving
+  the engine there. `session_processes` and `session_threads` keep DbgEng's selection ids separate
+  from operating-system PIDs/TIDs, and the full guard restores process, thread and scope together.
 - **Kernel pool walking** (`pool::query`): `find_tag`, `chunk_at` with neighbours, `tag_census`,
   `snapshot_report` — every answer paired with the coverage of the walk it came from.
 - **User-mode Segment Heap walking** (`heap`): version-aware queries over the same page-segment,

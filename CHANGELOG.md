@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `DebugEngine::session_threads`, current/set process and thread engine-id methods, and the
+  `DebuggerContext` / `DebuggerContextGuard` save-and-restore API. DbgEng's process selection can
+  implicitly move its thread, and either can invalidate the selected frame's scope, so the guard
+  restores all three as one context and refuses a token from a previous target before changing
+  any part of its successor.
+
 ## [0.3.0] - 2026-10-17
 
 This release lets a breakpoint callback read its hit and decide whether the target stops, decodes
