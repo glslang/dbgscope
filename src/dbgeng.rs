@@ -301,6 +301,14 @@ pub enum DbgEngError {
     #[error("this scope was read from a target the engine no longer holds")]
     ScopeFromAnotherTarget,
 
+    /// A saved process/thread/scope selection belongs only to the target it was read from.
+    ///
+    /// Kept separate from [`Self::ScopeFromAnotherTarget`] because restoring a debugger context
+    /// would move the current process and thread *before* it reached the scope unless the whole
+    /// token is rejected at the door. A stale context must leave the successor target untouched.
+    #[error("this debugger context was read from a target the engine no longer holds")]
+    DebuggerContextFromAnotherTarget,
+
     /// The sibling of [`Self::ScopeFromAnotherTarget`], for the same hazard on the other saved
     /// register state this crate hands out.
     ///
@@ -3194,6 +3202,43 @@ impl std::fmt::Debug for Scope {
     }
 }
 
+/// A restorable debugger selection: current process, current thread and symbol/register scope.
+///
+/// DbgEng owns three related pieces of ambient state. `SetCurrentProcessId` can implicitly move
+/// the current thread, and moving either can make a previously selected frame's scope describe a
+/// different stack. Saving only one of the three therefore cannot make a scoped inspection
+/// neutral. This token captures all of them and is returned through
+/// [`DebugEngine::set_debugger_context`]; [`DebugEngine::debugger_context_guard`] is the usual
+/// RAII form.
+///
+/// The ids are DbgEng's session-local ids, not operating-system ids. They are intentionally not
+/// editable: a caller selects with the explicitly named setters, while this value represents an
+/// engine state that actually existed and can be restored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DebuggerContext {
+    process_engine_id: u32,
+    thread_engine_id: u32,
+    scope: Scope,
+    target: u64,
+}
+
+impl DebuggerContext {
+    /// DbgEng's session-local id for the selected process.
+    pub fn process_engine_id(&self) -> u32 {
+        self.process_engine_id
+    }
+
+    /// DbgEng's process-local id for the selected thread.
+    pub fn thread_engine_id(&self) -> u32 {
+        self.thread_engine_id
+    }
+
+    /// The symbol/register scope selected inside that process and thread.
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+}
+
 /// What kind of event a breakpoint watches for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakpointKind {
@@ -5260,6 +5305,32 @@ impl DebugEngine {
         })
     }
 
+    /// DbgEng's session-local id for the current process.
+    ///
+    /// This is the namespace [`Self::set_current_process_engine_id`] and
+    /// [`Self::session_processes`] use. It is not the operating-system PID returned by
+    /// [`Self::current_process_system_id`].
+    pub fn current_process_engine_id(&self) -> Result<u32, DbgEngError> {
+        let objects = self.system_objects()?;
+        unsafe { objects.GetCurrentProcessId() }.map_err(|source| DbgEngError::Context {
+            operation: "reading the current process engine id".into(),
+            source,
+        })
+    }
+
+    /// Selects a process by DbgEng's session-local id.
+    ///
+    /// A process switch may implicitly select one of that process's threads. A caller performing
+    /// a temporary inspection should therefore hold a [`DebuggerContextGuard`] rather than save
+    /// only the previous process id.
+    pub fn set_current_process_engine_id(&self, id: u32) -> Result<(), DbgEngError> {
+        let objects = self.system_objects()?;
+        unsafe { objects.SetCurrentProcessId(id) }.map_err(|source| DbgEngError::Context {
+            operation: format!("selecting process engine id {id}"),
+            source,
+        })
+    }
+
     /// The operating-system process id of DbgEng's current process.
     pub fn current_process_system_id(&self) -> Result<u32, DbgEngError> {
         let objects: IDebugSystemObjects =
@@ -5306,6 +5377,33 @@ impl DebugEngine {
         let objects = self.system_objects()?;
         unsafe { objects.GetCurrentThreadSystemId() }.map_err(|source| DbgEngError::Context {
             operation: "reading the current thread id".into(),
+            source,
+        })
+    }
+
+    /// DbgEng's process-local id for the current thread.
+    ///
+    /// This is the namespace [`Self::set_current_thread_engine_id`] and
+    /// [`Self::session_threads`] use. It is not the operating-system TID returned by
+    /// [`Self::current_thread_system_id`]. On a kernel target DbgEng's threads are processors;
+    /// [`Self::current_processor`] is the explicit mapping for that target kind.
+    pub fn current_thread_engine_id(&self) -> Result<u32, DbgEngError> {
+        let objects = self.system_objects()?;
+        unsafe { objects.GetCurrentThreadId() }.map_err(|source| DbgEngError::Context {
+            operation: "reading the current thread engine id".into(),
+            source,
+        })
+    }
+
+    /// Selects a thread by DbgEng's id in the current process.
+    ///
+    /// Thread ids are process-local. Select the intended process first, and hold a
+    /// [`DebuggerContextGuard`] when this is temporary so the previous process, thread and scope
+    /// are restored together.
+    pub fn set_current_thread_engine_id(&self, id: u32) -> Result<(), DbgEngError> {
+        let objects = self.system_objects()?;
+        unsafe { objects.SetCurrentThreadId(id) }.map_err(|source| DbgEngError::Context {
+            operation: format!("selecting thread engine id {id}"),
             source,
         })
     }
@@ -7348,6 +7446,49 @@ impl DebugEngine {
         Ok(ScopeGuard {
             engine: self,
             saved: self.scope()?,
+        })
+    }
+
+    /// Reads the current process, thread and scope as one restorable token.
+    ///
+    /// A caller that only needs to report the selection can use the individual typed getters.
+    /// This value is for a caller that will move it: restoring the process without the thread, or
+    /// either without the scope, can leave later register and stack reads pointing somewhere
+    /// other than where they began.
+    pub fn debugger_context(&self) -> Result<DebuggerContext, DbgEngError> {
+        let process_engine_id = self.current_process_engine_id()?;
+        let thread_engine_id = self.current_thread_engine_id()?;
+        let scope = self.scope()?;
+        Ok(DebuggerContext {
+            process_engine_id,
+            thread_engine_id,
+            target: scope.target,
+            scope,
+        })
+    }
+
+    /// Restores a [`DebuggerContext`] read from this target.
+    ///
+    /// The target identity is checked **before any selection is changed**. Process comes first
+    /// because thread ids are process-local; the scope comes last because it belongs to the
+    /// restored thread's stack. The three engine calls cannot be atomic, so an error is also an
+    /// honest statement that restoration is unconfirmed — a caller that needs to surface that
+    /// result should call [`DebuggerContextGuard::restore`] explicitly instead of relying only on
+    /// its best-effort `Drop`.
+    pub fn set_debugger_context(&self, context: &DebuggerContext) -> Result<(), DbgEngError> {
+        if context.target != self.target_identity() {
+            return Err(DbgEngError::DebuggerContextFromAnotherTarget);
+        }
+        self.set_current_process_engine_id(context.process_engine_id)?;
+        self.set_current_thread_engine_id(context.thread_engine_id)?;
+        self.set_scope(&context.scope)
+    }
+
+    /// Captures the current process, thread and scope and restores them when dropped.
+    pub fn debugger_context_guard(&self) -> Result<DebuggerContextGuard<'_>, DbgEngError> {
+        Ok(DebuggerContextGuard {
+            engine: self,
+            saved: self.debugger_context()?,
         })
     }
 
@@ -9751,6 +9892,42 @@ impl DebugEngine {
         failure.map_or(Ok(()), Err)
     }
 
+    /// The threads in DbgEng's current process, as `(engine id, system tid)`.
+    ///
+    /// Thread engine ids are local to the selected process. A caller enumerating another process
+    /// selects that process first, preferably under [`Self::debugger_context_guard`], and then
+    /// calls this method. `GetThreadIdsByIndex` answers both namespaces in one snapshot, so a row
+    /// cannot pair an id from one reading with a TID from another.
+    ///
+    /// On a kernel target these are the engine's thread rows, which DbgEng uses for processors.
+    /// No processor number is inferred from either id; [`Self::current_processor`] is the typed
+    /// mapping for that separate namespace.
+    pub fn session_threads(&self) -> Result<Vec<(u32, u32)>, DbgEngError> {
+        if !self.has_target()? {
+            return Ok(Vec::new());
+        }
+        let system = self.system_objects()?;
+        let count = unsafe { system.GetNumberThreads() }.map_err(|source| DbgEngError::Context {
+            operation: "counting the threads in the current process".into(),
+            source,
+        })? as usize;
+        let mut ids = vec![0u32; count];
+        let mut tids = vec![0u32; count];
+        unsafe {
+            system.GetThreadIdsByIndex(
+                0,
+                count as u32,
+                Some(ids.as_mut_ptr()),
+                Some(tids.as_mut_ptr()),
+            )
+        }
+        .map_err(|source| DbgEngError::Context {
+            operation: "listing the threads in the current process".into(),
+            source,
+        })?;
+        Ok(ids.into_iter().zip(tids).collect())
+    }
+
     /// The user-mode processes in this session, as `(engine id, system pid)`.
     ///
     /// The engine id is what `SetCurrentProcessId` takes and the pid is what a caller knows a
@@ -10123,6 +10300,38 @@ impl Drop for ScopeGuard<'_> {
         // panicking would abort the process. A target that has gone away is the ordinary
         // failure, and it is refused inside `set_scope` rather than applied to its successor.
         let _ = self.engine.set_scope(&self.saved);
+    }
+}
+
+/// Holds the engine's process, thread and scope selection and restores all three when dropped.
+///
+/// From [`DebugEngine::debugger_context_guard`]. `Drop` is best-effort because it cannot report a
+/// target disappearing or one of DbgEng's three restore calls failing. A caller whose result must
+/// say whether restoration was confirmed calls [`Self::restore`] before the guard leaves scope.
+#[must_use = "the debugger context is restored when this is dropped, so dropping it immediately restores nothing later"]
+pub struct DebuggerContextGuard<'a> {
+    engine: &'a DebugEngine,
+    saved: DebuggerContext,
+}
+
+impl DebuggerContextGuard<'_> {
+    /// The process/thread/scope selection that will be restored.
+    pub fn saved(&self) -> &DebuggerContext {
+        &self.saved
+    }
+
+    /// Restores the saved selection now and reports whether every engine call succeeded.
+    pub fn restore(&self) -> Result<(), DbgEngError> {
+        self.engine.set_debugger_context(&self.saved)
+    }
+}
+
+impl Drop for DebuggerContextGuard<'_> {
+    fn drop(&mut self) {
+        // Best-effort for the same reason as `ScopeGuard`: a failure has nowhere to go here, and
+        // panicking during an unwind would abort the process. `set_debugger_context` refuses a
+        // stale token before it changes the successor target's process or thread.
+        let _ = self.engine.set_debugger_context(&self.saved);
     }
 }
 
@@ -15477,6 +15686,121 @@ mod tests {
         e.set_scope(&fresh)
             .expect("set_scope failed on a fresh scope");
         let _ = e.end_session();
+    }
+
+    /// The typed inventory carries both id namespaces, and the full guard restores all three
+    /// pieces of ambient debugger state after moving to another process and one of its threads.
+    #[test]
+    #[cfg(not(miri))]
+    fn test_thread_inventory_and_context_guard_restore_the_selection() {
+        let _debuggee = one_debuggee();
+        let e = DebugEngine::new();
+        e.launch_process("powershell.exe -NoLogo -NoProfile -Command Start-Sleep -Seconds 30")
+            .expect("launch failed");
+        // Let PowerShell initialise enough of its runtime to make this a real multi-thread target.
+        // The watchdog breaks it back in and leaves the session inspectable.
+        let _ = e.execute_and_wait("g", 2_000).expect("run failed");
+
+        let launched_threads = e.session_threads().expect("could not list launch threads");
+        assert!(
+            launched_threads.len() > 1,
+            "PowerShell initialised with only {launched_threads:?}; selecting another thread would be vacuous"
+        );
+        let current_thread = (
+            e.current_thread_engine_id()
+                .expect("current thread engine id"),
+            e.current_thread_system_id()
+                .expect("current thread system id"),
+        );
+        assert!(
+            launched_threads.contains(&current_thread),
+            "the selected thread {current_thread:?} is not in {launched_threads:?}"
+        );
+
+        // Add a second process to the same engine session. Process ids and thread ids are both
+        // small integers in their engine namespace, so the system-id comparisons below are what
+        // prove the setters did not accidentally consume an OS id.
+        let mut attached = a_process_to_attach_to();
+        e.attach_process(attached.id()).expect("attach failed");
+        let held = e.session_processes().expect("could not list processes");
+        assert_eq!(
+            held.len(),
+            2,
+            "the session does not hold both processes: {held:?}"
+        );
+
+        let before = e.debugger_context().expect("could not save context");
+        let (other_process, other_pid) = held
+            .iter()
+            .copied()
+            .find(|(engine_id, _)| *engine_id != before.process_engine_id())
+            .expect("no other process to select");
+        {
+            let guard = e.debugger_context_guard().expect("could not guard context");
+            e.set_current_process_engine_id(other_process)
+                .expect("could not select the other process");
+            assert_eq!(
+                e.current_process_system_id().expect("selected process pid"),
+                other_pid,
+                "the engine id selected a different OS process"
+            );
+            let threads = e.session_threads().expect("could not list other threads");
+            let (thread_engine_id, thread_system_id) = threads[0];
+            e.set_current_thread_engine_id(thread_engine_id)
+                .expect("could not select the other thread");
+            assert_eq!(
+                e.current_thread_system_id().expect("selected thread tid"),
+                thread_system_id,
+                "the engine id selected a different OS thread"
+            );
+
+            guard.restore().expect("explicit context restore failed");
+            assert_eq!(
+                e.debugger_context()
+                    .expect("could not read restored context"),
+                before,
+                "the explicit restore did not put process, thread and scope back"
+            );
+        }
+        assert_eq!(
+            e.debugger_context().expect("could not read dropped guard"),
+            before,
+            "dropping the guard moved the explicitly restored context"
+        );
+
+        e.end_session().expect("end_session failed");
+        let _ = attached.kill();
+        let _ = attached.wait();
+    }
+
+    /// A full context is rejected before its process id can be applied to a successor target.
+    #[test]
+    #[cfg(not(miri))]
+    fn test_a_stale_debugger_context_does_not_move_the_successor() {
+        let _debuggee = one_debuggee();
+        let e = DebugEngine::new();
+        e.launch_process("cmd.exe /c exit").expect("launch failed");
+        let stale = e.debugger_context().expect("could not save context");
+        e.end_session().expect("first end_session failed");
+
+        e.launch_process("cmd.exe /c exit")
+            .expect("second launch failed");
+        let before = e
+            .debugger_context()
+            .expect("could not read successor context");
+        let error = e
+            .set_debugger_context(&stale)
+            .expect_err("a stale context was restored onto the successor");
+        assert!(
+            matches!(error, DbgEngError::DebuggerContextFromAnotherTarget),
+            "wrong stale-context error: {error}"
+        );
+        assert_eq!(
+            e.debugger_context().expect("could not reread successor"),
+            before,
+            "the stale context moved the successor before it was refused"
+        );
+        e.end_session().expect("second end_session failed");
     }
 
     /// A debuggee that runs to completion during a `go` is an **ending**, not a catastrophe —

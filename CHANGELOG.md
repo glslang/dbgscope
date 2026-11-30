@@ -13,6 +13,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `DebugEngine::session_threads`, current/set process and thread engine-id methods, and the
+  `DebuggerContext` / `DebuggerContextGuard` save-and-restore API. DbgEng's process selection can
+  implicitly move its thread, and either can invalidate the selected frame's scope, so the guard
+  restores all three as one context and refuses a token from a previous target before changing
+  any part of its successor.
 - **`DebugEngine::ttd_position` reads a TTD replay's position typed**, as a `TtdPosition`
   (`sequence`, `steps`, ordered as the trace is, printing as `!tt` reads it), through the debugger
   data model rather than `!tt` or `dx` text. It answers `None` on anything that is not a trace, and
