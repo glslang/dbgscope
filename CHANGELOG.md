@@ -30,8 +30,10 @@ All notable changes to this project are documented here. The format follows
 
 - `windows` and `windows-core` move together from 0.62.2 to 0.101.0. The newer COM implementation
   macro requires callback objects to be `Send + Sync`; output capture is now synchronized, and
-  DbgEng interface borrows remain raw addresses whose documented lifetimes are owned by their
-  engine-thread guards rather than making the thread-affine interfaces themselves `Send`.
+  DbgEng interface borrows remain raw addresses protected by an in-flight callback lease. Restore
+  closes that lease before their engine-thread owners are released, so a caller retaining the
+  temporary observer gets an inert callback rather than a dangling interface, without making the
+  thread-affine interfaces themselves `Send`.
 - **A run cut short on a TTD replay is put back where it started.** TTD does not leave an
   interrupted replay where it had got to; it usually moves it to the trace's end, past every
   breakpoint the run had not reached, with no hit reported (windbg-mcp item 125). `execute_and_wait`,

@@ -92,6 +92,71 @@ struct Observation {
     requested: Option<HRESULT>,
 }
 
+struct CallbackLease {
+    previous: Option<usize>,
+    state: Mutex<CallbackLeaseState>,
+    idle: Condvar,
+}
+
+struct CallbackLeaseState {
+    active: bool,
+    calls: usize,
+}
+
+impl CallbackLease {
+    fn new(previous: Option<usize>) -> Self {
+        Self {
+            previous,
+            state: Mutex::new(CallbackLeaseState {
+                active: true,
+                calls: 0,
+            }),
+            idle: Condvar::new(),
+        }
+    }
+
+    fn enter(&self) -> Option<CallbackCall<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.active {
+            return None;
+        }
+        state.calls += 1;
+        Some(CallbackCall { lease: self })
+    }
+
+    fn deactivate(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = false;
+        while state.calls != 0 {
+            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).active
+    }
+}
+
+struct CallbackCall<'a> {
+    lease: &'a CallbackLease,
+}
+
+impl CallbackCall<'_> {
+    fn previous(&self) -> Option<usize> {
+        self.lease.previous
+    }
+}
+
+impl Drop for CallbackCall<'_> {
+    fn drop(&mut self) {
+        let mut state = self.lease.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.calls -= 1;
+        if state.calls == 0 {
+            self.lease.idle.notify_all();
+        }
+    }
+}
+
 #[implement(IDebugOutputCallbacksWide)]
 struct Observer {
     observation: Arc<Mutex<Observation>>,
@@ -100,12 +165,17 @@ struct Observer {
     /// implementations to be Send + Sync. The only call made through it is the documented
     /// cross-thread-safe `SetInterrupt` exception.
     control: usize,
-    /// Borrowed from `AnnouncementGuard`, which owns this callback's installation interval.
-    previous: Option<usize>,
+    /// Makes the two borrowed interface addresses usable only during this callback's installation
+    /// interval. Restoration closes the lease and waits for every entered call before their owners
+    /// are released; a caller retaining this observer afterwards gets a deliberate no-op.
+    lease: Arc<CallbackLease>,
     previous_mask: u32,
 }
 impl IDebugOutputCallbacksWide_Impl for Observer_Impl {
     fn Output(&self, mask: u32, text: &PCWSTR) -> windows::core::Result<()> {
+        let Some(call) = self.lease.enter() else {
+            return Ok(());
+        };
         // SAFETY: DbgEng supplies callback text valid until this callback returns.
         let decoded = unsafe { text.to_string() }.unwrap_or_default();
         let fire = self
@@ -127,7 +197,7 @@ impl IDebugOutputCallbacksWide_Impl for Observer_Impl {
                 .requested = Some(result.err().map_or(S_OK, |e| e.code()));
         }
         if mask & self.previous_mask != 0
-            && let Some(previous) = self.previous
+            && let Some(previous) = call.previous()
         {
             let raw = previous as *mut std::ffi::c_void;
             if let Some(previous) = unsafe { IDebugOutputCallbacksWide::from_raw_borrowed(&raw) } {
@@ -141,6 +211,8 @@ impl IDebugOutputCallbacksWide_Impl for Observer_Impl {
 pub(super) struct AnnouncementGuard<'a> {
     engine: &'a DebugEngine,
     previous: Option<IDebugOutputCallbacksWide>,
+    control: Option<IDebugControl4>,
+    lease: Arc<CallbackLease>,
     mask: u32,
     observation: Arc<Mutex<Observation>>,
     restored: RefCell<bool>,
@@ -160,16 +232,22 @@ impl<'a> AnnouncementGuard<'a> {
                 .GetOutputMask()
                 .map_err(DbgEngError::CommandFailed)?;
             let observation = Arc::new(Mutex::new(Observation::default()));
+            let control = engine.control.clone();
+            let lease = Arc::new(CallbackLease::new(
+                previous.as_ref().map(|callback| callback.as_raw() as usize),
+            ));
             let observer: IDebugOutputCallbacksWide = Observer {
                 observation: observation.clone(),
-                control: engine.control.as_raw() as usize,
-                previous: previous.as_ref().map(|callback| callback.as_raw() as usize),
+                control: control.as_raw() as usize,
+                lease: lease.clone(),
                 previous_mask: mask,
             }
             .into();
             let guard = Self {
                 engine,
                 previous,
+                control: Some(control),
+                lease,
                 mask,
                 observation,
                 restored: RefCell::new(false),
@@ -195,6 +273,9 @@ impl<'a> AnnouncementGuard<'a> {
                 .client
                 .SetOutputCallbacksWide(self.previous.as_ref())
                 .map_err(DbgEngError::CommandFailed)?;
+            // Once DbgEng no longer owns the observer, stop retained references from reaching the
+            // borrowed interfaces and wait out a call that entered before the replacement.
+            self.lease.deactivate();
             self.engine
                 .client
                 .SetOutputMask(self.mask)
@@ -234,14 +315,16 @@ impl<'a> AnnouncementGuard<'a> {
 }
 impl Drop for AnnouncementGuard<'_> {
     fn drop(&mut self) {
-        if self.restore().is_err() {
-            // A failed restore can leave `Observer` registered, and its raw forwarding pointer
-            // borrows this reference. Preserve that reference for the rest of the process rather
-            // than leave a callback DbgEng may still invoke holding a dangling pointer. The old
-            // representation kept the same reference inside the callback; this is the exceptional
-            // path's equivalent now that the callback state must be Send + Sync.
+        if self.restore().is_err() && self.lease.is_active() {
+            // A failed replacement can leave `Observer` registered and its lease open. Preserve
+            // both interface owners for the rest of the process rather than let that callback (or
+            // a retained reference to it) reach dangling addresses. This leak is confined to the
+            // exceptional path where DbgEng refused to release its callback.
             if let Some(previous) = self.previous.take() {
                 std::mem::forget(previous);
+            }
+            if let Some(control) = self.control.take() {
+                std::mem::forget(control);
             }
         }
     }
@@ -290,7 +373,7 @@ mod tests {
             client.SetOutputCallbacks(&sink).unwrap();
             client.SetOutputMask(DEBUG_OUTPUT_WARNING).unwrap();
         }
-        {
+        let retained = {
             let _guard = AnnouncementGuard::install(&engine).unwrap();
             let active = unsafe { client.GetOutputCallbacksWide().unwrap() };
             unsafe {
@@ -301,8 +384,14 @@ mod tests {
                     .Output(DEBUG_OUTPUT_WARNING, windows::core::w!("warning\n"))
                     .unwrap();
             }
-        }
+            active
+        };
         unsafe {
+            // A caller may retain the temporary observer after restoration. It is inert then:
+            // forwarding would reach an owner the guard is now allowed to release.
+            retained
+                .Output(DEBUG_OUTPUT_WARNING, windows::core::w!("retained\n"))
+                .unwrap();
             client
                 .GetOutputCallbacksWide()
                 .unwrap()
@@ -360,7 +449,7 @@ mod tests {
         let previous: IDebugOutputCallbacksWide = Observer {
             observation,
             control: engine.control.as_raw() as usize,
-            previous: None,
+            lease: Arc::new(CallbackLease::new(None)),
             previous_mask: 0,
         }
         .into();
