@@ -20,23 +20,24 @@ use windows::Win32::System::Diagnostics::Debug::Extensions::{
     DEBUG_BREAK_IO, DEBUG_BREAK_READ, DEBUG_BREAK_WRITE, DEBUG_BREAKPOINT_CODE,
     DEBUG_BREAKPOINT_DATA, DEBUG_BREAKPOINT_DEFERRED, DEBUG_BREAKPOINT_ENABLED,
     DEBUG_BREAKPOINT_ONE_SHOT, DEBUG_CLASS_KERNEL, DEBUG_ENGOPT_INITIAL_BREAK,
-    DEBUG_EVENT_BREAKPOINT, DEBUG_EVENT_EXCEPTION, DEBUG_EXECUTE_ECHO, DEBUG_INTERRUPT_ACTIVE,
-    DEBUG_KERNEL_SMALL_DUMP, DEBUG_LAST_EVENT_INFO_EXCEPTION, DEBUG_MODNAME_SYMBOL_FILE,
-    DEBUG_MODULE_PARAMETERS, DEBUG_MODULE_USER_MODE, DEBUG_OUTCTL_THIS_CLIENT, DEBUG_OUTPUT_NORMAL,
-    DEBUG_REGISTER_DESCRIPTION, DEBUG_REGISTER_SUB_REGISTER, DEBUG_STACK_FRAME, DEBUG_STATUS_BREAK,
+    DEBUG_EVENT_BREAKPOINT, DEBUG_EVENT_EXCEPTION, DEBUG_EXECUTE_ECHO, DEBUG_EXPR_MASM,
+    DEBUG_INTERRUPT_ACTIVE, DEBUG_KERNEL_SMALL_DUMP, DEBUG_LAST_EVENT_INFO_EXCEPTION,
+    DEBUG_MODNAME_SYMBOL_FILE, DEBUG_MODULE_PARAMETERS, DEBUG_MODULE_USER_MODE,
+    DEBUG_OUTCTL_THIS_CLIENT, DEBUG_OUTPUT_NORMAL, DEBUG_REGISTER_DESCRIPTION,
+    DEBUG_REGISTER_SUB_REGISTER, DEBUG_SCOPE_GROUP_ALL, DEBUG_STACK_FRAME, DEBUG_STATUS_BREAK,
     DEBUG_STATUS_GO, DEBUG_STATUS_GO_HANDLED, DEBUG_STATUS_GO_NOT_HANDLED, DEBUG_STATUS_MASK,
     DEBUG_STATUS_NO_CHANGE, DEBUG_STATUS_NO_DEBUGGEE, DEBUG_STATUS_REVERSE_GO,
     DEBUG_STATUS_REVERSE_STEP_BRANCH, DEBUG_STATUS_REVERSE_STEP_INTO,
     DEBUG_STATUS_REVERSE_STEP_OVER, DEBUG_STATUS_STEP_BRANCH, DEBUG_STATUS_STEP_INTO,
-    DEBUG_STATUS_STEP_OVER, DEBUG_SYMINFO_IMAGEHLP_MODULEW64, DEBUG_SYMTYPE_CODEVIEW,
-    DEBUG_SYMTYPE_COFF, DEBUG_SYMTYPE_DEFERRED, DEBUG_SYMTYPE_DIA, DEBUG_SYMTYPE_EXPORT,
-    DEBUG_SYMTYPE_NONE, DEBUG_SYMTYPE_PDB, DEBUG_SYMTYPE_SYM, DEBUG_VALUE, DEBUG_VALUE_FLOAT32,
-    DEBUG_VALUE_FLOAT64, DEBUG_VALUE_FLOAT80, DEBUG_VALUE_FLOAT82, DEBUG_VALUE_FLOAT128,
-    DEBUG_VALUE_INT8, DEBUG_VALUE_INT16, DEBUG_VALUE_INT32, DEBUG_VALUE_INT64,
-    DEBUG_VALUE_VECTOR64, DEBUG_VALUE_VECTOR128, DebugConnectWide, IDebugAdvanced2,
-    IDebugBreakpoint2, IDebugClient6, IDebugControl4, IDebugDataSpaces4,
-    IDebugEventContextCallbacks, IDebugOutputCallbacks, IDebugRegisters, IDebugSymbols3,
-    IDebugSystemObjects,
+    DEBUG_STATUS_STEP_OVER, DEBUG_SYMBOL_ENTRY, DEBUG_SYMBOL_IS_ARGUMENT, DEBUG_SYMBOL_IS_LOCAL,
+    DEBUG_SYMINFO_IMAGEHLP_MODULEW64, DEBUG_SYMTYPE_CODEVIEW, DEBUG_SYMTYPE_COFF,
+    DEBUG_SYMTYPE_DEFERRED, DEBUG_SYMTYPE_DIA, DEBUG_SYMTYPE_EXPORT, DEBUG_SYMTYPE_NONE,
+    DEBUG_SYMTYPE_PDB, DEBUG_SYMTYPE_SYM, DEBUG_VALUE, DEBUG_VALUE_FLOAT32, DEBUG_VALUE_FLOAT64,
+    DEBUG_VALUE_FLOAT80, DEBUG_VALUE_FLOAT82, DEBUG_VALUE_FLOAT128, DEBUG_VALUE_INT8,
+    DEBUG_VALUE_INT16, DEBUG_VALUE_INT32, DEBUG_VALUE_INT64, DEBUG_VALUE_VECTOR64,
+    DEBUG_VALUE_VECTOR128, DebugConnectWide, IDebugAdvanced2, IDebugBreakpoint2, IDebugClient6,
+    IDebugControl4, IDebugDataSpaces4, IDebugEventContextCallbacks, IDebugOutputCallbacks,
+    IDebugRegisters, IDebugSymbolGroup2, IDebugSymbols3, IDebugSystemObjects,
 };
 // The debugger data model, for what TTD publishes there and nowhere else: a replay's position.
 use windows::Win32::System::Diagnostics::Debug::Extensions::{
@@ -1349,6 +1350,18 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Whether `EvaluateWide` consumed an expression except for trailing whitespace.
+fn expression_tail_is_whitespace(expression: &[u16], remainder: u32) -> bool {
+    let end = expression.len().saturating_sub(1);
+    let Ok(remainder) = usize::try_from(remainder) else {
+        return false;
+    };
+    let Some(tail) = expression.get(remainder..end) else {
+        return false;
+    };
+    String::from_utf16(tail).is_ok_and(|tail| tail.chars().all(char::is_whitespace))
+}
+
 /// Where execution stopped after a [`DebugEngine::run_to_address`] request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunToOutcome {
@@ -1390,6 +1403,102 @@ pub enum Interruption {
     /// A host asked, through an [`InterruptHandle`]. Distinct from a deadline because the advice
     /// is different and mostly unnecessary: that caller knows, having asked.
     OnRequest,
+}
+
+/// A typed engine answer together with evidence that its caller's clock or host request won.
+///
+/// `value` is absent when the DbgEng call itself abandoned the answer on interruption. Some
+/// calls finish just after the watchdog fires and still produce a complete value; keeping it
+/// beside `cut_short` lets a caller use the evidence without pretending the deadline was met.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bounded<T> {
+    pub value: Option<T>,
+    pub cut_short: Option<Interruption>,
+}
+
+/// The unsigned 64-bit value produced by DbgEng's MASM evaluator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MasmEvaluation {
+    pub value: u64,
+}
+
+/// One name returned by DbgEng's wildcard symbol matcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolMatch {
+    pub name: String,
+    pub offset: u64,
+}
+
+/// A bounded prefix of a wildcard symbol match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolMatches {
+    pub matches: Vec<SymbolMatch>,
+    /// `true` when one more match existed beyond the requested limit.
+    pub truncated: bool,
+}
+
+/// The nearest symbol at or before an address, with its displacement kept separate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSymbol {
+    pub name: String,
+    pub offset: u64,
+    pub displacement: u64,
+}
+
+/// Source-line attribution carried by a PDB for an instruction address.
+///
+/// This names a source file; it does not claim that the source text is present on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLine {
+    pub file: String,
+    pub line: u32,
+    pub displacement: u64,
+}
+
+/// One field in a PDB type layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeField {
+    pub name: String,
+    pub type_id: Option<u32>,
+    pub type_name: Option<String>,
+    pub offset: Option<u32>,
+    pub size: Option<u32>,
+    /// Why the field's type metadata could not be read. The field name remains valid.
+    pub inspection_error: Option<String>,
+}
+
+/// A PDB type and the fields DbgEng exposes for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeLayout {
+    pub module: u64,
+    pub type_id: u32,
+    pub name: String,
+    pub size: u32,
+    pub fields: Vec<TypeField>,
+}
+
+/// One argument or local in DbgEng's current frame scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeSymbol {
+    pub name: String,
+    pub type_name: Option<String>,
+    pub size: Option<u32>,
+    pub offset: Option<u64>,
+    pub register: Option<u32>,
+    /// DbgEng's own value rendering, including its unavailable/optimized markers.
+    pub value: Option<String>,
+    /// Why no value rendering could be obtained. Absence is not rendered as an empty value.
+    pub value_error: Option<String>,
+    pub is_argument: bool,
+    pub is_local: bool,
+}
+
+/// A bounded prefix of the arguments and locals in the current frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeSymbols {
+    pub symbols: Vec<ScopeSymbol>,
+    pub total: usize,
+    pub truncated: bool,
 }
 
 /// What one `WaitForEvent` did — produced **once**, by the call that waited.
@@ -3768,6 +3877,20 @@ fn read_engine_string(
     Ok(nul_terminated(&buffer))
 }
 
+/// Wide-string counterpart to [`read_engine_string`] for DbgEng's `*Wide` APIs.
+fn read_engine_wide_string(
+    mut get: impl FnMut(Option<&mut [u16]>, Option<*mut u32>) -> windows::core::Result<()>,
+) -> windows::core::Result<String> {
+    let mut needed = 0u32;
+    get(None, Some(&mut needed))?;
+    if needed <= 1 {
+        return Ok(String::new());
+    }
+    let mut buffer = vec![0u16; needed as usize];
+    get(Some(&mut buffer), None)?;
+    Ok(wide_to_string(&buffer))
+}
+
 /// Splits one rendered disassembly line into its byte and mnemonic columns.
 ///
 /// The line is `<address> <bytes> <mnemonic and operands>`, whitespace-separated, and the address
@@ -5180,6 +5303,413 @@ impl DebugEngine {
             size: params.Size,
             timestamp: params.TimeDateStamp,
             checksum: params.Checksum,
+        })
+    }
+
+    /// Runs one symbol/evaluator operation under the same scoped watchdog used by bounded
+    /// commands and symbol reloads.
+    ///
+    /// DbgEng's symbol APIs may synchronously contact a symbol server. A timeout therefore has
+    /// to reach the call already in progress; checking a clock after it returns is not a bound.
+    /// `SetInterrupt` is the documented cross-thread entry point and the watchdog's only engine
+    /// call. A host request is attributed to this operation through the same operation scope.
+    fn bounded_symbol_call<T>(
+        &self,
+        timeout_ms: u32,
+        call: impl FnOnce() -> Result<T, DbgEngError>,
+    ) -> Result<Bounded<T>, DbgEngError> {
+        let operation = self.begin_operation();
+        self.drain_an_unowned_break(Some(operation.id));
+        let watchdog = (timeout_ms > 0).then(|| {
+            let handle = self.interrupt_handle();
+            Watchdog::arm(Duration::from_millis(u64::from(timeout_ms)), move || {
+                let _ = handle.break_in_only();
+            })
+        });
+        let result = call();
+        let by_watchdog = watchdog.is_some_and(Watchdog::disarm);
+        let cut_short = operation.cut_short_by(by_watchdog, timeout_ms);
+        if cut_short.is_some() {
+            let _ = self.interrupted();
+        }
+        match (result, cut_short) {
+            (Ok(value), cut_short) => Ok(Bounded {
+                value: Some(value),
+                cut_short,
+            }),
+            (Err(_), Some(cut_short)) => Ok(Bounded {
+                value: None,
+                cut_short: Some(cut_short),
+            }),
+            (Err(error), None) => Err(error),
+        }
+    }
+
+    /// Evaluates one expression as MASM and returns its full unsigned 64-bit value.
+    ///
+    /// The engine's ambient evaluator is restored before this returns, including when evaluation
+    /// fails. The expression is passed as a parameter, not interpolated into debugger command
+    /// text, and trailing non-whitespace input is rejected rather than silently ignored.
+    pub fn evaluate_masm_bounded(
+        &self,
+        expression: &str,
+        timeout_ms: u32,
+    ) -> Result<Bounded<MasmEvaluation>, DbgEngError> {
+        let expression = to_wide(expression);
+        self.bounded_symbol_call(timeout_ms, || {
+            let previous = unsafe { self.control.GetExpressionSyntax() }.map_err(|source| {
+                DbgEngError::Context {
+                    operation: "reading the expression syntax".into(),
+                    source,
+                }
+            })?;
+            unsafe { self.control.SetExpressionSyntax(DEBUG_EXPR_MASM) }.map_err(|source| {
+                DbgEngError::Context {
+                    operation: "selecting the MASM expression syntax".into(),
+                    source,
+                }
+            })?;
+            let mut value = DEBUG_VALUE::default();
+            let mut remainder = 0u32;
+            let evaluated = unsafe {
+                self.control.EvaluateWide(
+                    PCWSTR::from_raw(expression.as_ptr()),
+                    DEBUG_VALUE_INT64,
+                    &mut value,
+                    Some(&mut remainder),
+                )
+            };
+            let restored = unsafe { self.control.SetExpressionSyntax(previous) };
+            if let Err(source) = restored {
+                return Err(DbgEngError::Context {
+                    operation: "restoring the expression syntax".into(),
+                    source,
+                });
+            }
+            evaluated.map_err(|source| DbgEngError::Context {
+                operation: "evaluating a MASM expression".into(),
+                source,
+            })?;
+            if !expression_tail_is_whitespace(&expression, remainder) {
+                return Err(DbgEngError::InvalidCommand);
+            }
+            // SAFETY: `EvaluateWide` was asked for `DEBUG_VALUE_INT64`, returned success and
+            // therefore initialised the `I64` arm named by that requested tag.
+            let value = unsafe { value.Anonymous.Anonymous.I64 };
+            Ok(MasmEvaluation { value })
+        })
+    }
+
+    /// Resolves an exact symbol name under a caller-supplied deadline.
+    pub fn symbol_offset_bounded(
+        &self,
+        name: &str,
+        timeout_ms: u32,
+    ) -> Result<Bounded<u64>, DbgEngError> {
+        let name = to_wide(name);
+        self.bounded_symbol_call(timeout_ms, || {
+            unsafe {
+                self.symbols
+                    .GetOffsetByNameWide(PCWSTR::from_raw(name.as_ptr()))
+            }
+            .map_err(|source| DbgEngError::Context {
+                operation: "resolving an exact symbol".into(),
+                source,
+            })
+        })
+    }
+
+    /// Resolves the nearest symbol at or before `address`, preserving lookup failures.
+    pub fn symbol_at_bounded(
+        &self,
+        address: u64,
+        timeout_ms: u32,
+    ) -> Result<Bounded<ResolvedSymbol>, DbgEngError> {
+        self.bounded_symbol_call(timeout_ms, || {
+            let mut displacement = 0u64;
+            let name = read_engine_wide_string(|buffer, size| unsafe {
+                self.symbols
+                    .GetNameByOffsetWide(address, buffer, size, Some(&mut displacement))
+            })
+            .map_err(|source| DbgEngError::Context {
+                operation: format!("resolving the nearest symbol to {address:#x}"),
+                source,
+            })?;
+            if name.is_empty() {
+                return Err(DbgEngError::Context {
+                    operation: format!("resolving the nearest symbol to {address:#x}"),
+                    source: E_NOINTERFACE.into(),
+                });
+            }
+            Ok(ResolvedSymbol {
+                name,
+                offset: address.saturating_sub(displacement),
+                displacement,
+            })
+        })
+    }
+
+    /// Enumerates a wildcard symbol match, returning at most `limit` rows and probing once more
+    /// to say whether the result was truncated.
+    pub fn symbol_matches_bounded(
+        &self,
+        pattern: &str,
+        limit: usize,
+        timeout_ms: u32,
+    ) -> Result<Bounded<SymbolMatches>, DbgEngError> {
+        let pattern = to_wide(pattern);
+        self.bounded_symbol_call(timeout_ms, || {
+            let handle = unsafe {
+                self.symbols
+                    .StartSymbolMatchWide(PCWSTR::from_raw(pattern.as_ptr()))
+            }
+            .map_err(|source| DbgEngError::Context {
+                operation: "starting a wildcard symbol match".into(),
+                source,
+            })?;
+            let enumerated = (|| {
+                let mut matches = Vec::new();
+                let wanted = limit.saturating_add(1);
+                while matches.len() < wanted {
+                    let mut offset = 0u64;
+                    let next = read_engine_wide_string(|buffer, size| unsafe {
+                        self.symbols
+                            .GetNextSymbolMatchWide(handle, buffer, size, Some(&mut offset))
+                    });
+                    match next {
+                        Ok(name) => matches.push(SymbolMatch { name, offset }),
+                        Err(source) if source.code() == E_NOINTERFACE => break,
+                        Err(source) => {
+                            return Err(DbgEngError::Context {
+                                operation: "enumerating wildcard symbol matches".into(),
+                                source,
+                            });
+                        }
+                    }
+                }
+                let truncated = matches.len() > limit;
+                matches.truncate(limit);
+                Ok(SymbolMatches { matches, truncated })
+            })();
+            let ended = unsafe { self.symbols.EndSymbolMatch(handle) }.map_err(|source| {
+                DbgEngError::Context {
+                    operation: "ending a wildcard symbol match".into(),
+                    source,
+                }
+            });
+            match (enumerated, ended) {
+                (Err(error), _) => Err(error),
+                (Ok(_), Err(error)) => Err(error),
+                (Ok(matches), Ok(())) => Ok(matches),
+            }
+        })
+    }
+
+    /// The name of one PDB type id.
+    pub fn type_name(&self, module: u64, type_id: u32) -> Result<String, DbgEngError> {
+        read_engine_wide_string(|buffer, size| unsafe {
+            self.symbols.GetTypeNameWide(module, type_id, buffer, size)
+        })
+        .map_err(|source| DbgEngError::Context {
+            operation: format!("resolving the name of type id {type_id}"),
+            source,
+        })
+    }
+
+    /// Reads one type layout, including per-field failures, under a symbol-query deadline.
+    pub fn type_layout_bounded(
+        &self,
+        module: u64,
+        name: &str,
+        timeout_ms: u32,
+    ) -> Result<Bounded<TypeLayout>, DbgEngError> {
+        self.bounded_symbol_call(timeout_ms, || {
+            let type_id = self.type_id(module, name)?;
+            let size = self.type_size(module, type_id)?;
+            let fields = self
+                .field_names(module, type_id)
+                .into_iter()
+                .map(
+                    |name| match self.field_type_and_offset(module, type_id, &name) {
+                        Ok((field_type, offset)) => {
+                            let type_name = self.type_name(module, field_type);
+                            let field_size = self.type_size(module, field_type);
+                            let inspection_error = match (&type_name, &field_size) {
+                                (Err(name_error), Err(size_error)) => Some(format!(
+                                    "type name: {name_error}; type size: {size_error}"
+                                )),
+                                (Err(error), _) => Some(format!("type name: {error}")),
+                                (_, Err(error)) => Some(format!("type size: {error}")),
+                                (Ok(_), Ok(_)) => None,
+                            };
+                            TypeField {
+                                name,
+                                type_id: Some(field_type),
+                                type_name: type_name.ok(),
+                                offset: Some(offset),
+                                size: field_size.ok(),
+                                inspection_error,
+                            }
+                        }
+                        Err(error) => TypeField {
+                            name,
+                            type_id: None,
+                            type_name: None,
+                            offset: None,
+                            size: None,
+                            inspection_error: Some(error.to_string()),
+                        },
+                    },
+                )
+                .collect();
+            Ok(TypeLayout {
+                module,
+                type_id,
+                name: self.type_name(module, type_id)?,
+                size,
+                fields,
+            })
+        })
+    }
+
+    /// Reads arguments and locals from DbgEng's current frame scope.
+    pub fn scope_symbols_bounded(
+        &self,
+        limit: usize,
+        timeout_ms: u32,
+    ) -> Result<Bounded<ScopeSymbols>, DbgEngError> {
+        self.bounded_symbol_call(timeout_ms, || {
+            let group: IDebugSymbolGroup2 = unsafe {
+                self.symbols
+                    .GetScopeSymbolGroup2(DEBUG_SCOPE_GROUP_ALL, None::<&IDebugSymbolGroup2>)
+            }
+            .map_err(|source| DbgEngError::Context {
+                operation: "opening the current frame's arguments and locals".into(),
+                source,
+            })?;
+            let total =
+                unsafe { group.GetNumberSymbols() }.map_err(|source| DbgEngError::Context {
+                    operation: "counting the current frame's arguments and locals".into(),
+                    source,
+                })? as usize;
+            let mut symbols = Vec::with_capacity(total.min(limit));
+            for index in 0..u32::try_from(total.min(limit)).unwrap_or(u32::MAX) {
+                let name = read_engine_wide_string(|buffer, size| unsafe {
+                    group.GetSymbolNameWide(index, buffer, size)
+                })
+                .map_err(|source| DbgEngError::Context {
+                    operation: format!("reading scope symbol {index}'s name"),
+                    source,
+                })?;
+                let type_name = read_engine_wide_string(|buffer, size| unsafe {
+                    group.GetSymbolTypeNameWide(index, buffer, size)
+                })
+                .ok()
+                .filter(|name| !name.is_empty());
+                let size = unsafe { group.GetSymbolSize(index) }.ok();
+                let offset = unsafe { group.GetSymbolOffset(index) }
+                    .ok()
+                    .filter(|offset| *offset != DEBUG_INVALID_OFFSET);
+                let register = unsafe { group.GetSymbolRegister(index) }
+                    .ok()
+                    .filter(|register| *register != DEBUG_ANY_ID);
+                let (value, value_error) = match read_engine_wide_string(|buffer, size| unsafe {
+                    group.GetSymbolValueTextWide(index, buffer, size)
+                }) {
+                    Ok(value) => (Some(value), None),
+                    Err(error) => (None, Some(error.to_string())),
+                };
+                let mut entry = DEBUG_SYMBOL_ENTRY::default();
+                unsafe { group.GetSymbolEntryInformation(index, &mut entry) }.map_err(
+                    |source| DbgEngError::Context {
+                        operation: format!("classifying scope symbol {index}"),
+                        source,
+                    },
+                )?;
+                symbols.push(ScopeSymbol {
+                    name,
+                    type_name,
+                    size,
+                    offset,
+                    register,
+                    value,
+                    value_error,
+                    is_argument: entry.Flags & DEBUG_SYMBOL_IS_ARGUMENT != 0,
+                    is_local: entry.Flags & DEBUG_SYMBOL_IS_LOCAL != 0,
+                });
+            }
+            Ok(ScopeSymbols {
+                symbols,
+                total,
+                truncated: total > limit,
+            })
+        })
+    }
+
+    /// Maps an address to the source file and line recorded in its PDB.
+    pub fn source_line_bounded(
+        &self,
+        address: u64,
+        timeout_ms: u32,
+    ) -> Result<Bounded<SourceLine>, DbgEngError> {
+        self.bounded_symbol_call(timeout_ms, || {
+            let mut line = 0u32;
+            let mut displacement = 0u64;
+            let file = read_engine_wide_string(|buffer, size| unsafe {
+                self.symbols.GetLineByOffsetWide(
+                    address,
+                    Some(&mut line),
+                    buffer,
+                    size,
+                    Some(&mut displacement),
+                )
+            })
+            .map_err(|source| DbgEngError::Context {
+                operation: format!("resolving source for {address:#x}"),
+                source,
+            })?;
+            Ok(SourceLine {
+                file,
+                line,
+                displacement,
+            })
+        })
+    }
+
+    /// The engine's source search path.
+    pub fn source_path(&self) -> Result<String, DbgEngError> {
+        read_engine_wide_string(|buffer, size| unsafe {
+            self.symbols.GetSourcePathWide(buffer, size)
+        })
+        .map_err(|source| DbgEngError::Context {
+            operation: "reading the source path".into(),
+            source,
+        })
+    }
+
+    /// Replaces the engine's source search path.
+    pub fn set_source_path(&self, path: &str) -> Result<(), DbgEngError> {
+        let path = to_wide(path);
+        unsafe {
+            self.symbols
+                .SetSourcePathWide(PCWSTR::from_raw(path.as_ptr()))
+        }
+        .map_err(|source| DbgEngError::Context {
+            operation: "setting the source path".into(),
+            source,
+        })
+    }
+
+    /// Appends one element to the engine's source search path.
+    pub fn append_source_path(&self, path: &str) -> Result<(), DbgEngError> {
+        let path = to_wide(path);
+        unsafe {
+            self.symbols
+                .AppendSourcePathWide(PCWSTR::from_raw(path.as_ptr()))
+        }
+        .map_err(|source| DbgEngError::Context {
+            operation: "appending to the source path".into(),
+            source,
         })
     }
 
@@ -10588,6 +11118,24 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn an_evaluation_may_leave_only_trailing_whitespace() {
+        let expression = to_wide("nt!Symbol + 8  \t");
+        let after_expression = "nt!Symbol + 8".encode_utf16().count() as u32;
+        assert!(expression_tail_is_whitespace(&expression, after_expression));
+        assert!(expression_tail_is_whitespace(
+            &expression,
+            (expression.len() - 1) as u32
+        ));
+    }
+
+    #[test]
+    fn an_evaluation_must_not_ignore_input_or_an_invalid_remainder() {
+        let expression = to_wide("1 + unresolved");
+        assert!(!expression_tail_is_whitespace(&expression, 1));
+        assert!(!expression_tail_is_whitespace(&expression, u32::MAX));
+    }
 
     /// The two predicates over `GetDebuggeeType`'s pair, against the qualifiers DbgEng defines.
     ///
