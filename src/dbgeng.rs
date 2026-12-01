@@ -29,15 +29,16 @@ use windows::Win32::System::Diagnostics::Debug::Extensions::{
     DEBUG_STATUS_NO_CHANGE, DEBUG_STATUS_NO_DEBUGGEE, DEBUG_STATUS_REVERSE_GO,
     DEBUG_STATUS_REVERSE_STEP_BRANCH, DEBUG_STATUS_REVERSE_STEP_INTO,
     DEBUG_STATUS_REVERSE_STEP_OVER, DEBUG_STATUS_STEP_BRANCH, DEBUG_STATUS_STEP_INTO,
-    DEBUG_STATUS_STEP_OVER, DEBUG_SYMBOL_ENTRY, DEBUG_SYMBOL_IS_ARGUMENT, DEBUG_SYMBOL_IS_LOCAL,
-    DEBUG_SYMINFO_IMAGEHLP_MODULEW64, DEBUG_SYMTYPE_CODEVIEW, DEBUG_SYMTYPE_COFF,
-    DEBUG_SYMTYPE_DEFERRED, DEBUG_SYMTYPE_DIA, DEBUG_SYMTYPE_EXPORT, DEBUG_SYMTYPE_NONE,
-    DEBUG_SYMTYPE_PDB, DEBUG_SYMTYPE_SYM, DEBUG_VALUE, DEBUG_VALUE_FLOAT32, DEBUG_VALUE_FLOAT64,
-    DEBUG_VALUE_FLOAT80, DEBUG_VALUE_FLOAT82, DEBUG_VALUE_FLOAT128, DEBUG_VALUE_INT8,
-    DEBUG_VALUE_INT16, DEBUG_VALUE_INT32, DEBUG_VALUE_INT64, DEBUG_VALUE_VECTOR64,
-    DEBUG_VALUE_VECTOR128, DebugConnectWide, IDebugAdvanced2, IDebugBreakpoint2, IDebugClient6,
-    IDebugControl4, IDebugDataSpaces4, IDebugEventContextCallbacks, IDebugOutputCallbacks,
-    IDebugRegisters, IDebugSymbolGroup2, IDebugSymbols3, IDebugSystemObjects,
+    DEBUG_STATUS_STEP_OVER, DEBUG_SYMBOL_IS_ARGUMENT, DEBUG_SYMBOL_IS_LOCAL,
+    DEBUG_SYMBOL_PARAMETERS, DEBUG_SYMINFO_IMAGEHLP_MODULEW64, DEBUG_SYMTYPE_CODEVIEW,
+    DEBUG_SYMTYPE_COFF, DEBUG_SYMTYPE_DEFERRED, DEBUG_SYMTYPE_DIA, DEBUG_SYMTYPE_EXPORT,
+    DEBUG_SYMTYPE_NONE, DEBUG_SYMTYPE_PDB, DEBUG_SYMTYPE_SYM, DEBUG_VALUE, DEBUG_VALUE_FLOAT32,
+    DEBUG_VALUE_FLOAT64, DEBUG_VALUE_FLOAT80, DEBUG_VALUE_FLOAT82, DEBUG_VALUE_FLOAT128,
+    DEBUG_VALUE_INT8, DEBUG_VALUE_INT16, DEBUG_VALUE_INT32, DEBUG_VALUE_INT64,
+    DEBUG_VALUE_VECTOR64, DEBUG_VALUE_VECTOR128, DebugConnectWide, IDebugAdvanced2,
+    IDebugBreakpoint2, IDebugClient6, IDebugControl4, IDebugDataSpaces4,
+    IDebugEventContextCallbacks, IDebugOutputCallbacks, IDebugRegisters, IDebugSymbolGroup2,
+    IDebugSymbols3, IDebugSystemObjects,
 };
 // The debugger data model, for what TTD publishes there and nowhere else: a replay's position.
 use windows::Win32::System::Diagnostics::Debug::Extensions::{
@@ -5653,13 +5654,14 @@ impl DebugEngine {
                     Ok(value) => (Some(value), None),
                     Err(error) => (None, Some(error.to_string())),
                 };
-                let mut entry = DEBUG_SYMBOL_ENTRY::default();
-                unsafe { group.GetSymbolEntryInformation(index, &mut entry) }.map_err(
-                    |source| DbgEngError::Context {
+                let mut parameters = [DEBUG_SYMBOL_PARAMETERS::default()];
+                unsafe { group.GetSymbolParameters(index, &mut parameters) }.map_err(|source| {
+                    DbgEngError::Context {
                         operation: format!("classifying scope symbol {index}"),
                         source,
-                    },
-                )?;
+                    }
+                })?;
+                let flags = parameters[0].Flags;
                 symbols.push(ScopeSymbol {
                     name,
                     type_name,
@@ -5668,8 +5670,8 @@ impl DebugEngine {
                     register,
                     value,
                     value_error,
-                    is_argument: entry.Flags & DEBUG_SYMBOL_IS_ARGUMENT != 0,
-                    is_local: entry.Flags & DEBUG_SYMBOL_IS_LOCAL != 0,
+                    is_argument: flags & DEBUG_SYMBOL_IS_ARGUMENT != 0,
+                    is_local: flags & DEBUG_SYMBOL_IS_LOCAL != 0,
                 });
             }
             Ok(ScopeSymbols {
