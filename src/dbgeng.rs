@@ -5356,37 +5356,30 @@ impl DebugEngine {
         timeout_ms: u32,
     ) -> Result<Bounded<MasmEvaluation>, DbgEngError> {
         let expression = to_wide(expression);
-        self.bounded_symbol_call(timeout_ms, || {
-            let previous = unsafe { self.control.GetExpressionSyntax() }.map_err(|source| {
-                DbgEngError::Context {
-                    operation: "reading the expression syntax".into(),
-                    source,
-                }
-            })?;
-            unsafe { self.control.SetExpressionSyntax(DEBUG_EXPR_MASM) }.map_err(|source| {
-                DbgEngError::Context {
-                    operation: "selecting the MASM expression syntax".into(),
-                    source,
-                }
-            })?;
+        let previous = unsafe { self.control.GetExpressionSyntax() }.map_err(|source| {
+            DbgEngError::Context {
+                operation: "reading the expression syntax".into(),
+                source,
+            }
+        })?;
+        unsafe { self.control.SetExpressionSyntax(DEBUG_EXPR_MASM) }.map_err(|source| {
+            DbgEngError::Context {
+                operation: "selecting the MASM expression syntax".into(),
+                source,
+            }
+        })?;
+        let evaluated = self.bounded_symbol_call(timeout_ms, || {
             let mut value = DEBUG_VALUE::default();
             let mut remainder = 0u32;
-            let evaluated = unsafe {
+            unsafe {
                 self.control.EvaluateWide(
                     PCWSTR::from_raw(expression.as_ptr()),
                     DEBUG_VALUE_INT64,
                     &mut value,
                     Some(&mut remainder),
                 )
-            };
-            let restored = unsafe { self.control.SetExpressionSyntax(previous) };
-            if let Err(source) = restored {
-                return Err(DbgEngError::Context {
-                    operation: "restoring the expression syntax".into(),
-                    source,
-                });
             }
-            evaluated.map_err(|source| DbgEngError::Context {
+            .map_err(|source| DbgEngError::Context {
                 operation: "evaluating a MASM expression".into(),
                 source,
             })?;
@@ -5397,7 +5390,16 @@ impl DebugEngine {
             // therefore initialised the `I64` arm named by that requested tag.
             let value = unsafe { value.Anonymous.Anonymous.I64 };
             Ok(MasmEvaluation { value })
-        })
+        });
+        // The watchdog is disarmed and its pending break drained before restoring ambient state,
+        // so an interrupt aimed at evaluation cannot turn the restoration itself into its victim.
+        unsafe { self.control.SetExpressionSyntax(previous) }.map_err(|source| {
+            DbgEngError::Context {
+                operation: "restoring the expression syntax".into(),
+                source,
+            }
+        })?;
+        evaluated
     }
 
     /// Resolves an exact symbol name under a caller-supplied deadline.
@@ -5569,6 +5571,38 @@ impl DebugEngine {
                 size,
                 fields,
             })
+        })
+    }
+
+    /// Reads bytes through DbgEng's typed-data API rather than treating the instance as an
+    /// unrelated virtual-memory range.
+    pub fn read_typed_data_bounded(
+        &self,
+        address: u64,
+        module: u64,
+        type_id: u32,
+        size: u32,
+        timeout_ms: u32,
+    ) -> Result<Bounded<Vec<u8>>, DbgEngError> {
+        self.bounded_symbol_call(timeout_ms, || {
+            let mut buffer = try_buffer(size as usize, address, size as usize)?;
+            let mut read = 0u32;
+            unsafe {
+                self.symbols.ReadTypedDataVirtual(
+                    address,
+                    module,
+                    type_id,
+                    buffer.as_mut_ptr().cast(),
+                    size,
+                    Some(&mut read),
+                )
+            }
+            .map_err(|source| DbgEngError::Context {
+                operation: format!("reading {size} bytes of type id {type_id} at {address:#x}"),
+                source,
+            })?;
+            buffer.truncate((read as usize).min(buffer.len()));
+            Ok(buffer)
         })
     }
 
