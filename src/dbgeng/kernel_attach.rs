@@ -95,8 +95,13 @@ struct Observation {
 #[implement(IDebugOutputCallbacksWide)]
 struct Observer {
     observation: Arc<Mutex<Observation>>,
-    control: IDebugControl4,
-    previous: Option<IDebugOutputCallbacksWide>,
+    /// Borrowed from the engine that owns the installed callback. Stored as an address because
+    /// windows 0.101 correctly makes interface wrappers non-Send while requiring COM callback
+    /// implementations to be Send + Sync. The only call made through it is the documented
+    /// cross-thread-safe `SetInterrupt` exception.
+    control: usize,
+    /// Borrowed from `AnnouncementGuard`, which owns this callback's installation interval.
+    previous: Option<usize>,
     previous_mask: u32,
 }
 impl IDebugOutputCallbacksWide_Impl for Observer_Impl {
@@ -112,16 +117,22 @@ impl IDebugOutputCallbacksWide_Impl for Observer_Impl {
         if fire {
             // SetInterrupt is documented safe at any time. No wait or other engine call is
             // reentered here; mark the notice fired before this call to reject recursive output.
-            let result = unsafe { self.control.SetInterrupt(DEBUG_INTERRUPT_ACTIVE) };
+            let raw = self.control as *mut std::ffi::c_void;
+            let result = unsafe { IDebugControl4::from_raw_borrowed(&raw) }
+                .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))
+                .and_then(|control| unsafe { control.SetInterrupt(DEBUG_INTERRUPT_ACTIVE) });
             self.observation
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .requested = Some(result.err().map_or(S_OK, |e| e.code()));
         }
         if mask & self.previous_mask != 0
-            && let Some(previous) = &self.previous
+            && let Some(previous) = self.previous
         {
-            unsafe { previous.Output(mask, *text) }?;
+            let raw = previous as *mut std::ffi::c_void;
+            if let Some(previous) = unsafe { IDebugOutputCallbacksWide::from_raw_borrowed(&raw) } {
+                unsafe { previous.Output(mask, *text) }?;
+            }
         }
         Ok(())
     }
@@ -151,8 +162,8 @@ impl<'a> AnnouncementGuard<'a> {
             let observation = Arc::new(Mutex::new(Observation::default()));
             let observer: IDebugOutputCallbacksWide = Observer {
                 observation: observation.clone(),
-                control: engine.control.clone(),
-                previous: previous.clone(),
+                control: engine.control.as_raw() as usize,
+                previous: previous.as_ref().map(|callback| callback.as_raw() as usize),
                 previous_mask: mask,
             }
             .into();
@@ -223,7 +234,16 @@ impl<'a> AnnouncementGuard<'a> {
 }
 impl Drop for AnnouncementGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.restore();
+        if self.restore().is_err() {
+            // A failed restore can leave `Observer` registered, and its raw forwarding pointer
+            // borrows this reference. Preserve that reference for the rest of the process rather
+            // than leave a callback DbgEng may still invoke holding a dangling pointer. The old
+            // representation kept the same reference inside the callback; this is the exceptional
+            // path's equivalent now that the callback state must be Send + Sync.
+            if let Some(previous) = self.previous.take() {
+                std::mem::forget(previous);
+            }
+        }
     }
 }
 
@@ -339,7 +359,7 @@ mod tests {
         let observation = Arc::new(Mutex::new(Observation::default()));
         let previous: IDebugOutputCallbacksWide = Observer {
             observation,
-            control: engine.control.clone(),
+            control: engine.control.as_raw() as usize,
             previous: None,
             previous_mask: 0,
         }

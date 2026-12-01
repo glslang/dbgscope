@@ -49,16 +49,13 @@ thiserror = "2.0.18"
 # `use windows::core as windows_core;` alias does not satisfy it, because an alias is a module item
 # and `::name` is not.
 #
-# The version tracks `windows`, which requires `windows-core ^0.62.2`. crates.io has 0.100.0, and a
-# dependency check will call this outdated; taking it is not an upgrade but a **second** copy in the
-# graph. Measured 2026-09-15: the macro then emits paths into 0.100 while the interfaces come from
-# `windows`'s 0.62.2, and the build fails with `the trait bound IDebugOutputCallbacks:
-# windows_core::Interface is not satisfied`. 0.100 also wants Rust 1.95 against this crate's 1.88
-# floor. Move this only when the umbrella `windows` crate moves, and keep the two in step.
-windows-core = "0.62.2"
+# The version tracks `windows`: the macro and the interfaces must resolve through the same
+# `windows-core` release or their nominally identical COM traits are different Rust types. Keep the
+# two direct dependencies in step.
+windows-core = "0.101.0"
 
 [dependencies.windows]
-version = "0.62.2"
+version = "0.101.0"
 features = [
     "Win32_Foundation",
     "Win32_System_Diagnostics_Debug",
@@ -99,7 +96,7 @@ disarm64 = "0.2"
 # library list above would still build, and the deletion would only be found by a downstream
 # consumer.
 [dev-dependencies.windows]
-version = "0.62.2"
+version = "0.101.0"
 features = [
     "Win32_System_Threading",
     # `GetConsoleProcessList` and `EnumWindows`/`IsWindowVisible`, which is how the launch tests

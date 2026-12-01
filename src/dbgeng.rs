@@ -10,7 +10,7 @@ mod kernel_attach;
 
 use thiserror::Error;
 use windows::Win32::Foundation::{
-    E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_UNEXPECTED, S_FALSE, S_OK,
+    E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, E_UNEXPECTED, S_FALSE, S_OK,
 };
 use windows::core::{HRESULT, IUnknown, Interface, PCSTR, PCWSTR, PWSTR};
 
@@ -86,7 +86,11 @@ impl BreakpointAction {
 /// wait the hit arrived in. Every breakpoint, not only the ones its owner set: a callback that
 /// does not recognise one -- by [`BreakpointHit::id`] -- should answer
 /// [`BreakpointAction::Default`], which leaves it exactly as it was.
-pub type BreakpointCallback = Box<dyn Fn(&BreakpointHit<'_>) -> BreakpointAction>;
+///
+/// `Send + Sync` is required by the COM implementation contract in `windows` 0.101. DbgEng still
+/// invokes the callback on this client's engine thread; the bounds make the callback object safe
+/// for COM to retain and release without declaring a thread-affine closure to be thread-safe.
+pub type BreakpointCallback = Box<dyn Fn(&BreakpointHit<'_>) -> BreakpointAction + Send + Sync>;
 
 /// One breakpoint hit, as a [`BreakpointCallback`] is handed it: which breakpoint, where it is,
 /// and an engine to read the stop through.
@@ -6310,8 +6314,7 @@ impl DebugEngine {
 
         // Buffer accumulates output across the many Output() callbacks DbgEng emits
         // (one per chunk/line) — it must append, not overwrite.
-        let mut output_buffer = Vec::<u8>::with_capacity(4096);
-        let output_callbacks = OutputCallbacks::new(&mut output_buffer);
+        let (output_callbacks, output_buffer) = OutputCallbacks::new();
         let output_interface: IDebugOutputCallbacks = output_callbacks.into();
 
         // Set the output callbacks
@@ -6331,6 +6334,7 @@ impl DebugEngine {
         unsafe {
             let _ = self.client.SetOutputCallbacks(None);
         }
+        let output_buffer = captured_output(&output_buffer);
 
         result.map_err(|source| printed(DbgEngError::CommandFailed(source), &output_buffer))?;
 
@@ -6377,8 +6381,7 @@ impl DebugEngine {
         // could make this command swallow a genuine error as though it had been aborted.
         let operation = self.begin_operation();
 
-        let mut output_buffer = Vec::<u8>::with_capacity(4096);
-        let output_callbacks = OutputCallbacks::new(&mut output_buffer);
+        let (output_callbacks, output_buffer) = OutputCallbacks::new();
         let output_interface: IDebugOutputCallbacks = output_callbacks.into();
         unsafe {
             self.client
@@ -6408,6 +6411,7 @@ impl DebugEngine {
         unsafe {
             let _ = self.client.SetOutputCallbacks(None);
         }
+        let output_buffer = captured_output(&output_buffer);
 
         // Either origin aborts the command the same way, so both take the recovery below; only the
         // note is the watchdog's alone. Nothing here waited, so the answer comes from the
@@ -6699,8 +6703,7 @@ impl DebugEngine {
         // Before the run and before the capture, so the evaluation prints into neither.
         let mark = self.replay_mark();
 
-        let mut output_buffer = Vec::<u8>::with_capacity(4096);
-        let output_callbacks = OutputCallbacks::new(&mut output_buffer);
+        let (output_callbacks, output_buffer) = OutputCallbacks::new();
         let output_interface: IDebugOutputCallbacks = output_callbacks.into();
 
         unsafe {
@@ -6721,6 +6724,7 @@ impl DebugEngine {
         unsafe {
             let _ = self.client.SetOutputCallbacks(None);
         }
+        let output_buffer = captured_output(&output_buffer);
 
         // A break — either origin's — makes both of these fail, exactly as it does in
         // `execute_command_bounded` — and for the same reason the output must survive it, since a
@@ -6874,8 +6878,7 @@ impl DebugEngine {
         // Captured, because the pump is where the interesting output is: the command that set the
         // run state printed only its own echo, and the breakpoint banner, module loads and stop
         // reason all arrive here.
-        let mut output_buffer = Vec::<u8>::with_capacity(4096);
-        let output_callbacks = OutputCallbacks::new(&mut output_buffer);
+        let (output_callbacks, output_buffer) = OutputCallbacks::new();
         let output_interface: IDebugOutputCallbacks = output_callbacks.into();
         unsafe {
             self.client
@@ -6888,6 +6891,7 @@ impl DebugEngine {
         unsafe {
             let _ = self.client.SetOutputCallbacks(None);
         }
+        let output_buffer = captured_output(&output_buffer);
 
         // The same three-way origin as `execute_and_wait`, and now for the same reason as well as
         // by the same rule: the pump attributed it, and the watchdog no longer shares a channel
@@ -6980,8 +6984,7 @@ impl DebugEngine {
         // As in `execute_and_wait`: where a replay stands, so a run cut short can be put back.
         let mark = self.replay_mark();
 
-        let mut output_buffer = Vec::<u8>::with_capacity(4096);
-        let output_callbacks = OutputCallbacks::new(&mut output_buffer);
+        let (output_callbacks, output_buffer) = OutputCallbacks::new();
         let output_interface: IDebugOutputCallbacks = output_callbacks.into();
         unsafe {
             self.client
@@ -7027,6 +7030,7 @@ impl DebugEngine {
         unsafe {
             let _ = self.client.SetOutputCallbacks(None);
         }
+        let output_buffer = captured_output(&output_buffer);
 
         let output = String::from_utf8_lossy(&output_buffer).to_string();
 
@@ -7105,7 +7109,7 @@ impl DebugEngine {
     pub fn set_breakpoint_callback(&self, callback: BreakpointCallback) -> Result<(), DbgEngError> {
         let callbacks: IDebugEventContextCallbacks = DebugEventContextCallbacks {
             callback,
-            client: self.client.as_raw(),
+            client: self.client.as_raw() as usize,
         }
         .into();
         unsafe { self.client.SetEventContextCallbacks(Some(&callbacks)) }.map_err(|source| {
@@ -10341,15 +10345,23 @@ impl Drop for DebuggerContextGuard<'_> {
 )]
 #[derive(Debug)]
 pub struct OutputCallbacks {
-    buffer: *mut Vec<u8>,
+    buffer: Arc<Mutex<Vec<u8>>>,
 }
 
 impl OutputCallbacks {
-    fn new(buffer: &mut Vec<u8>) -> Self {
-        Self {
-            buffer: buffer as *mut Vec<u8>,
-        }
+    fn new() -> (Self, Arc<Mutex<Vec<u8>>>) {
+        let buffer = Arc::new(Mutex::new(Vec::with_capacity(4096)));
+        (
+            Self {
+                buffer: buffer.clone(),
+            },
+            buffer,
+        )
     }
+}
+
+fn captured_output(buffer: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
+    buffer.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[allow(non_snake_case)]
@@ -10368,9 +10380,10 @@ impl windows::Win32::System::Diagnostics::Debug::Extensions::IDebugOutputCallbac
         if let Ok(str_slice) = c_str.to_str() {
             // Append: DbgEng calls Output() once per chunk, so clearing here would
             // discard everything but the final chunk.
-            unsafe {
-                (*self.buffer).extend_from_slice(str_slice.as_bytes());
-            }
+            self.buffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(str_slice.as_bytes());
         }
         Ok(())
     }
@@ -17626,8 +17639,8 @@ mod tests {
         };
 
         type Seen = Result<(u32, u64, u64, u64), String>;
-        let hits: std::rc::Rc<RefCell<Vec<Seen>>> = std::rc::Rc::default();
-        let recorded = std::rc::Rc::clone(&hits);
+        let hits: Arc<Mutex<Vec<Seen>>> = Arc::default();
+        let recorded = Arc::clone(&hits);
         let callback: BreakpointCallback = Box::new(move |hit: &BreakpointHit<'_>| {
             let read = (|| {
                 Ok::<_, DbgEngError>((
@@ -17637,7 +17650,7 @@ mod tests {
                     hit.engine().current_thread_data_offset()?,
                 ))
             })();
-            let mut recorded = recorded.borrow_mut();
+            let mut recorded = recorded.lock().unwrap_or_else(|e| e.into_inner());
             recorded.push(read.map_err(|e| e.to_string()));
             if recorded.len() < 2 {
                 BreakpointAction::Go
@@ -17658,7 +17671,7 @@ mod tests {
             "the run must end on the callback's Break: {run:?}"
         );
 
-        let hits = hits.borrow();
+        let hits = hits.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
             hits.len(),
             2,
@@ -17758,7 +17771,7 @@ struct DebugEventContextCallbacks {
     /// one that calls them, so while a call into them runs it is alive. They are made by
     /// [`DebugEngine::set_breakpoint_callback`] and registered on this client only, and this type
     /// is private, so they cannot be registered on a client this does not name.
-    client: *mut std::ffi::c_void,
+    client: usize,
 }
 
 #[allow(non_snake_case)]
@@ -17781,7 +17794,8 @@ impl windows::Win32::System::Diagnostics::Debug::Extensions::IDebugEventContextC
         // SAFETY: `client` is the client calling us -- see the field -- so it is alive for the
         // duration of this call, and borrowing it adds no reference; the clone below is the
         // view's own, released when the view drops.
-        let Some(client) = (unsafe { IDebugClient6::from_raw_borrowed(&self.client) }) else {
+        let raw = self.client as *mut std::ffi::c_void;
+        let Some(client) = (unsafe { IDebugClient6::from_raw_borrowed(&raw) }) else {
             return Ok(());
         };
         // A hit the callback cannot be shown has no opinion on it, exactly as a panic has none.

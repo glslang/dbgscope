@@ -67,9 +67,9 @@
 //! startup burst of allocations and the rest waited on a process that had gone quiet. The rate was
 //! the target's, not the way's -- hence a fresh process per phase.
 
-use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dbgscope::dbgeng::{
@@ -211,10 +211,10 @@ impl Phase {
 /// Question 1: a callback answering `Default` on every hit stops on the first one.
 fn default_is_no_callback(engine: &DebugEngine, location: &str, seconds: u32) {
     println!("\n======== 1. Default is what no callback is ========");
-    let seen = Rc::new(Cell::new(0u32));
-    let counter = Rc::clone(&seen);
+    let seen = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&seen);
     let callback: BreakpointCallback = Box::new(move |_: &BreakpointHit<'_>| {
-        counter.set(counter.get() + 1);
+        counter.fetch_add(1, Ordering::Relaxed);
         BreakpointAction::Default
     });
     let Some(armed) = Armed::new(engine, location, None, None, Some(callback)) else {
@@ -223,7 +223,7 @@ fn default_is_no_callback(engine: &DebugEngine, location: &str, seconds: u32) {
     let ran = run(engine, seconds);
     println!(
         "  hits seen {} (want 1), stopped at {} (breakpoint {:#x}), {:.1} ms",
-        seen.get(),
+        seen.load(Ordering::Relaxed),
         ran.stopped_at
             .map_or_else(|| "?".into(), |a| format!("{a:#x}")),
         armed.address,
@@ -246,8 +246,8 @@ enum Way {
 /// Questions 2-4: let `hits - 1` hits through one way, stop on the last, and time it.
 fn let_hits_through(engine: &DebugEngine, location: &str, hits: u32, seconds: u32, way: Way) {
     println!("\n======== {way:?} ========");
-    let seen = Rc::new(Cell::new(0u32));
-    let reads = Rc::new(RefCell::new(EngineReads::default()));
+    let seen = Arc::new(AtomicU32::new(0));
+    let reads = Arc::new(Mutex::new(EngineReads::default()));
     let (pass_count, command, callback): (Option<u32>, Option<String>, Option<BreakpointCallback>) =
         match way {
             Way::PassCount => (Some(hits), None, None),
@@ -259,23 +259,21 @@ fn let_hits_through(engine: &DebugEngine, location: &str, hits: u32, seconds: u3
                 None,
             ),
             Way::Go | Way::GoReadingEngine => {
-                let counter = Rc::clone(&seen);
-                let reads = Rc::clone(&reads);
+                let counter = Arc::clone(&seen);
+                let reads = Arc::clone(&reads);
                 let read_engine = matches!(way, Way::GoReadingEngine);
                 let arguments = argument_registers(engine);
                 (
                     None,
                     None,
                     Some(Box::new(move |hit: &BreakpointHit<'_>| {
-                        let n = counter.get() + 1;
-                        counter.set(n);
+                        let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
                         if read_engine {
-                            let result =
-                                read_through(hit, &arguments, &mut reads.borrow_mut(), n == 1);
+                            let mut reads = reads.lock().unwrap_or_else(|e| e.into_inner());
+                            let result = read_through(hit, &arguments, &mut reads, n == 1);
                             match result {
-                                Ok(()) => reads.borrow_mut().clean += 1,
+                                Ok(()) => reads.clean += 1,
                                 Err(why) => {
-                                    let mut reads = reads.borrow_mut();
                                     reads.failed += 1;
                                     reads.first_failure.get_or_insert(why);
                                 }
@@ -299,7 +297,7 @@ fn let_hits_through(engine: &DebugEngine, location: &str, hits: u32, seconds: u3
     let ran = run(engine, seconds);
     let elapsed = ran.elapsed;
     let counted = match way {
-        Way::Go | Way::GoReadingEngine => Some(seen.get()),
+        Way::Go | Way::GoReadingEngine => Some(seen.load(Ordering::Relaxed)),
         Way::CommandText => {
             let read = pseudo_register(engine, "$t19");
             if read.is_none() {
@@ -324,7 +322,7 @@ fn let_hits_through(engine: &DebugEngine, location: &str, hits: u32, seconds: u3
         ),
     }
     if matches!(way, Way::GoReadingEngine) {
-        let reads = reads.borrow();
+        let reads = reads.lock().unwrap_or_else(|e| e.into_inner());
         println!(
             "  engine reads inside the callback: {} clean, {} failed{}",
             reads.clean,
@@ -368,11 +366,10 @@ fn let_hits_through(engine: &DebugEngine, location: &str, hits: u32, seconds: u3
 /// Whether a breakpoint's command still runs on a hit the callback lets through.
 fn command_beside_callback(engine: &DebugEngine, location: &str, seconds: u32) {
     println!("\n======== a command beside a callback that answers Go ========");
-    let seen = Rc::new(Cell::new(0u32));
-    let counter = Rc::clone(&seen);
+    let seen = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&seen);
     let callback: BreakpointCallback = Box::new(move |_: &BreakpointHit<'_>| {
-        let n = counter.get() + 1;
-        counter.set(n);
+        let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
         if n < 3 {
             BreakpointAction::Go
         } else {
@@ -392,7 +389,7 @@ fn command_beside_callback(engine: &DebugEngine, location: &str, seconds: u32) {
     match engine.execute_and_wait("g", seconds * 1000) {
         Ok(run) => println!(
             "  callback saw {} hits; the command ran {} times; {:.1} ms; cut_short={:?}",
-            seen.get(),
+            seen.load(Ordering::Relaxed),
             run.output.matches("PROBE-COMMAND-RAN").count(),
             started.elapsed().as_secs_f64() * 1000.0,
             run.cut_short

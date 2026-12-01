@@ -82,7 +82,7 @@ When touching this module, mind the `owns_session` invariant, the stdout-isolati
 
 - `snake_case` for functions/variables, `PascalCase` for types/structs
 - Custom error types use `thiserror`; prefer `Result`/`Option` over panics in library code
-- Windows API via the `windows` crate (currently `0.62.2`); add required feature flags in `Cargo.toml` under `[dependencies.windows]`
+- Windows API via the `windows` crate (currently `0.101.0`); add required feature flags in `Cargo.toml` under `[dependencies.windows]`
 - `unsafe` is expected at Windows FFI boundaries; keep unsafe blocks minimal and localized
 - Key dependencies: `windows`/`windows-core` (FFI), `thiserror` (errors), `hex`
 
