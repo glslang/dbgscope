@@ -7958,6 +7958,47 @@ impl DebugEngine {
         })
     }
 
+    /// Selects one frame from the current thread's stack as DbgEng's symbol scope.
+    ///
+    /// This is the typed equivalent of `.frame <index>`. It does not select a process or thread;
+    /// a caller making a temporary selection should hold a [`DebuggerContextGuard`] around those
+    /// changes and this one so all three are restored together.
+    pub fn set_scope_frame(&self, index: u32) -> Result<(), DbgEngError> {
+        const MAX_SCOPED_FRAME: u32 = 4096;
+        if index >= MAX_SCOPED_FRAME {
+            return Err(DbgEngError::Context {
+                operation: format!("selecting stack frame {index}"),
+                source: E_INVALIDARG.into(),
+            });
+        }
+        let wanted = index as usize + 1;
+        let mut frames = vec![DEBUG_STACK_FRAME::default(); wanted];
+        let mut filled = 0u32;
+        unsafe {
+            self.control
+                .GetStackTrace(0, 0, 0, &mut frames, Some(&mut filled))
+        }
+        .map_err(|source| DbgEngError::Context {
+            operation: format!("walking the stack to select frame {index}"),
+            source,
+        })?;
+        if filled <= index {
+            return Err(DbgEngError::Context {
+                operation: format!("selecting stack frame {index}"),
+                source: E_NOINTERFACE.into(),
+            });
+        }
+        let frame = &frames[index as usize];
+        unsafe {
+            self.symbols
+                .SetScope(frame.InstructionOffset, Some(frame), None, 0)
+        }
+        .map_err(|source| DbgEngError::Context {
+            operation: format!("selecting stack frame {index}"),
+            source,
+        })
+    }
+
     /// Reads the current [`Scope`] and hands back a guard that restores it when dropped.
     ///
     /// The shape to wrap a scope-moving command in, because it puts the scope back on *every*
