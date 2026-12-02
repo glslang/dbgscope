@@ -15,6 +15,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `DebugEngine::thread_basic_info` returns DbgEng's per-thread exit status, priority, cumulative
+  execution times, start address and affinity as typed optional fields. Each option follows the
+  corresponding `DEBUG_TBINFO_*` validity bit, so a dump that did not record a field is distinct
+  from one that recorded zero.
 - `DebugEngine::session_threads`, current/set process and thread engine-id methods, and the
   `DebuggerContext` / `DebuggerContextGuard` save-and-restore API. DbgEng's process selection can
   implicitly move its thread, and either can invalidate the selected frame's scope, so the guard
