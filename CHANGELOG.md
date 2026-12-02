@@ -15,6 +15,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `DebugEngine::virtual_region` now returns allocation base/protection and the typed
+  private/mapped/image backing kind in addition to the run's current state and protection.
+- `DebugEngine::handle_data` returns DbgEng's typed basic, type-name and object-name facts for one
+  handle in the selected user-mode process, preserving an unnamed object separately from a name
+  that the target advertised but the engine could not read.
 - `DebugEngine::thread_basic_info` returns DbgEng's per-thread exit status, priority, cumulative
   execution times, start address and affinity as typed optional fields. Each option follows the
   corresponding `DEBUG_TBINFO_*` validity bit, so a dump that did not record a field is distinct
