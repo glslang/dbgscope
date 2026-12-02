@@ -32,7 +32,10 @@ use windows::Win32::System::Diagnostics::Debug::Extensions::{
     DEBUG_STATUS_STEP_OVER, DEBUG_SYMBOL_IS_ARGUMENT, DEBUG_SYMBOL_IS_LOCAL,
     DEBUG_SYMBOL_PARAMETERS, DEBUG_SYMINFO_IMAGEHLP_MODULEW64, DEBUG_SYMTYPE_CODEVIEW,
     DEBUG_SYMTYPE_COFF, DEBUG_SYMTYPE_DEFERRED, DEBUG_SYMTYPE_DIA, DEBUG_SYMTYPE_EXPORT,
-    DEBUG_SYMTYPE_NONE, DEBUG_SYMTYPE_PDB, DEBUG_SYMTYPE_SYM, DEBUG_VALUE, DEBUG_VALUE_FLOAT32,
+    DEBUG_SYMTYPE_NONE, DEBUG_SYMTYPE_PDB, DEBUG_SYMTYPE_SYM,
+    DEBUG_SYSOBJINFO_THREAD_BASIC_INFORMATION, DEBUG_TBINFO_AFFINITY, DEBUG_TBINFO_EXIT_STATUS,
+    DEBUG_TBINFO_PRIORITY, DEBUG_TBINFO_PRIORITY_CLASS, DEBUG_TBINFO_START_OFFSET,
+    DEBUG_TBINFO_TIMES, DEBUG_THREAD_BASIC_INFORMATION, DEBUG_VALUE, DEBUG_VALUE_FLOAT32,
     DEBUG_VALUE_FLOAT64, DEBUG_VALUE_FLOAT80, DEBUG_VALUE_FLOAT82, DEBUG_VALUE_FLOAT128,
     DEBUG_VALUE_INT8, DEBUG_VALUE_INT16, DEBUG_VALUE_INT32, DEBUG_VALUE_INT64,
     DEBUG_VALUE_VECTOR64, DEBUG_VALUE_VECTOR128, DebugConnectWide, IDebugAdvanced2,
@@ -2484,6 +2487,57 @@ impl ExtraEventInfo {
 /// which is `0xc0000025` — the status raised by trying to continue past one of these, not the flag
 /// that says so.
 const EXCEPTION_NONCONTINUABLE: u32 = 0x1;
+
+/// Cumulative execution times and lifetime timestamps for one operating-system thread.
+///
+/// DbgEng returns all four under one validity flag, so they stay grouped: a caller cannot mistake
+/// a zero-filled field for a time the target actually recorded. The units are the `FILETIME` units
+/// used by Windows thread accounting -- 100-nanosecond intervals. Creation and exit are absolute
+/// timestamps since 1601-01-01 UTC; kernel and user are cumulative durations. An active thread's
+/// `exit_time_100ns` is zero, not unavailable, when this group is present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadTimes {
+    pub create_time_100ns: u64,
+    pub exit_time_100ns: u64,
+    pub kernel_time_100ns: u64,
+    pub user_time_100ns: u64,
+}
+
+/// The target-recorded basic information for one thread.
+///
+/// Each optional field mirrors a `DEBUG_TBINFO_*` validity bit. This matters most for dumps:
+/// DbgEng can enumerate a thread whose dump stream did not record its timing or affinity, and a
+/// zero in that absent field is not evidence about the thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadBasicInfo {
+    pub exit_status: Option<u32>,
+    pub priority_class: Option<u32>,
+    /// The raw `ULONG` representation returned by DbgEng. Negative `THREAD_PRIORITY_*` constants
+    /// therefore appear in their two's-complement form.
+    pub priority: Option<u32>,
+    pub times: Option<ThreadTimes>,
+    pub start_offset: Option<u64>,
+    pub affinity: Option<u64>,
+}
+
+impl ThreadBasicInfo {
+    fn from_raw(raw: DEBUG_THREAD_BASIC_INFORMATION) -> Self {
+        let present = |flag| raw.Valid & flag != 0;
+        Self {
+            exit_status: present(DEBUG_TBINFO_EXIT_STATUS).then_some(raw.ExitStatus),
+            priority_class: present(DEBUG_TBINFO_PRIORITY_CLASS).then_some(raw.PriorityClass),
+            priority: present(DEBUG_TBINFO_PRIORITY).then_some(raw.Priority),
+            times: present(DEBUG_TBINFO_TIMES).then_some(ThreadTimes {
+                create_time_100ns: raw.CreateTime,
+                exit_time_100ns: raw.ExitTime,
+                kernel_time_100ns: raw.KernelTime,
+                user_time_100ns: raw.UserTime,
+            }),
+            start_offset: present(DEBUG_TBINFO_START_OFFSET).then_some(raw.StartOffset),
+            affinity: present(DEBUG_TBINFO_AFFINITY).then_some(raw.Affinity),
+        }
+    }
+}
 
 /// A target's `CONTEXT`, exactly as the engine handed it over.
 ///
@@ -10539,6 +10593,48 @@ impl DebugEngine {
         failure.map_or(Ok(()), Err)
     }
 
+    /// Target-recorded basic information for a thread in DbgEng's current process.
+    ///
+    /// `engine_id` is the first element returned by [`Self::session_threads`], not the operating
+    /// system TID beside it. Thread engine ids are process-local, so a caller inspecting another
+    /// process selects that process first, preferably under [`Self::debugger_context_guard`].
+    ///
+    /// This is a target query, not an operating-system query. It therefore works for recorded
+    /// user-mode targets when their dump contains the corresponding stream and does not silently
+    /// substitute facts about a live host process that happens to reuse the same TID.
+    pub fn thread_basic_info(&self, engine_id: u32) -> Result<ThreadBasicInfo, DbgEngError> {
+        let advanced =
+            self.client
+                .cast::<IDebugAdvanced2>()
+                .map_err(|source| DbgEngError::Context {
+                    operation: "querying IDebugAdvanced2".into(),
+                    source,
+                })?;
+        let mut raw = DEBUG_THREAD_BASIC_INFORMATION::default();
+        let mut info_size = 0;
+        // Read the HRESULT through the vtable. The generated wrapper maps both S_OK and S_FALSE
+        // to `Ok(())`, but this call defines S_FALSE as a truncated record. Accepting its zeroed
+        // tail would manufacture valid-looking thread facts.
+        let status = unsafe {
+            (Interface::vtable(&advanced).GetSystemObjectInformation)(
+                Interface::as_raw(&advanced),
+                DEBUG_SYSOBJINFO_THREAD_BASIC_INFORMATION,
+                0,
+                engine_id,
+                (&raw mut raw).cast(),
+                std::mem::size_of::<DEBUG_THREAD_BASIC_INFORMATION>() as u32,
+                &raw mut info_size,
+            )
+        };
+        if status != S_OK {
+            return Err(DbgEngError::Context {
+                operation: format!("reading basic information for thread engine id {engine_id}"),
+                source: windows::core::Error::from_hresult(status),
+            });
+        }
+        Ok(ThreadBasicInfo::from_raw(raw))
+    }
+
     /// The threads in DbgEng's current process, as `(engine id, system tid)`.
     ///
     /// Thread engine ids are local to the selected process. A caller enumerating another process
@@ -11271,6 +11367,39 @@ mod tests {
                 .expect_err("a failing HRESULT was accepted")
                 .code(),
             E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn thread_basic_information_obeys_each_validity_bit() {
+        let raw = DEBUG_THREAD_BASIC_INFORMATION {
+            Valid: DEBUG_TBINFO_EXIT_STATUS | DEBUG_TBINFO_TIMES | DEBUG_TBINFO_START_OFFSET,
+            ExitStatus: 259,
+            PriorityClass: 0x20,
+            Priority: u32::MAX,
+            CreateTime: 11,
+            ExitTime: 0,
+            KernelTime: 22,
+            UserTime: 33,
+            StartOffset: 0x1234,
+            Affinity: 0xff,
+        };
+
+        assert_eq!(
+            ThreadBasicInfo::from_raw(raw),
+            ThreadBasicInfo {
+                exit_status: Some(259),
+                priority_class: None,
+                priority: None,
+                times: Some(ThreadTimes {
+                    create_time_100ns: 11,
+                    exit_time_100ns: 0,
+                    kernel_time_100ns: 22,
+                    user_time_100ns: 33,
+                }),
+                start_offset: Some(0x1234),
+                affinity: None,
+            }
         );
     }
 
@@ -16413,6 +16542,17 @@ mod tests {
         assert!(
             launched_threads.contains(&current_thread),
             "the selected thread {current_thread:?} is not in {launched_threads:?}"
+        );
+        let basic = e
+            .thread_basic_info(current_thread.0)
+            .expect("could not read current thread basic information");
+        assert!(
+            basic.times.is_some(),
+            "the live thread carried no cumulative execution times: {basic:?}"
+        );
+        assert!(
+            basic.start_offset.is_some(),
+            "the live thread carried no start address: {basic:?}"
         );
 
         // Add a second process to the same engine session. Process ids and thread ids are both
