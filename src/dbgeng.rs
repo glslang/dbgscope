@@ -21,18 +21,19 @@ use windows::Win32::System::Diagnostics::Debug::Extensions::{
     DEBUG_BREAKPOINT_DATA, DEBUG_BREAKPOINT_DEFERRED, DEBUG_BREAKPOINT_ENABLED,
     DEBUG_BREAKPOINT_ONE_SHOT, DEBUG_CLASS_KERNEL, DEBUG_ENGOPT_INITIAL_BREAK,
     DEBUG_EVENT_BREAKPOINT, DEBUG_EVENT_EXCEPTION, DEBUG_EXECUTE_ECHO, DEBUG_EXPR_MASM,
-    DEBUG_INTERRUPT_ACTIVE, DEBUG_KERNEL_SMALL_DUMP, DEBUG_LAST_EVENT_INFO_EXCEPTION,
-    DEBUG_MODNAME_SYMBOL_FILE, DEBUG_MODULE_PARAMETERS, DEBUG_MODULE_USER_MODE,
-    DEBUG_OUTCTL_THIS_CLIENT, DEBUG_OUTPUT_NORMAL, DEBUG_REGISTER_DESCRIPTION,
-    DEBUG_REGISTER_SUB_REGISTER, DEBUG_SCOPE_GROUP_ALL, DEBUG_STACK_FRAME, DEBUG_STATUS_BREAK,
-    DEBUG_STATUS_GO, DEBUG_STATUS_GO_HANDLED, DEBUG_STATUS_GO_NOT_HANDLED, DEBUG_STATUS_MASK,
-    DEBUG_STATUS_NO_CHANGE, DEBUG_STATUS_NO_DEBUGGEE, DEBUG_STATUS_REVERSE_GO,
-    DEBUG_STATUS_REVERSE_STEP_BRANCH, DEBUG_STATUS_REVERSE_STEP_INTO,
-    DEBUG_STATUS_REVERSE_STEP_OVER, DEBUG_STATUS_STEP_BRANCH, DEBUG_STATUS_STEP_INTO,
-    DEBUG_STATUS_STEP_OVER, DEBUG_SYMBOL_IS_ARGUMENT, DEBUG_SYMBOL_IS_LOCAL,
-    DEBUG_SYMBOL_PARAMETERS, DEBUG_SYMINFO_IMAGEHLP_MODULEW64, DEBUG_SYMTYPE_CODEVIEW,
-    DEBUG_SYMTYPE_COFF, DEBUG_SYMTYPE_DEFERRED, DEBUG_SYMTYPE_DIA, DEBUG_SYMTYPE_EXPORT,
-    DEBUG_SYMTYPE_NONE, DEBUG_SYMTYPE_PDB, DEBUG_SYMTYPE_SYM,
+    DEBUG_HANDLE_DATA_BASIC, DEBUG_HANDLE_DATA_TYPE_BASIC, DEBUG_HANDLE_DATA_TYPE_OBJECT_NAME_WIDE,
+    DEBUG_HANDLE_DATA_TYPE_TYPE_NAME_WIDE, DEBUG_INTERRUPT_ACTIVE, DEBUG_KERNEL_SMALL_DUMP,
+    DEBUG_LAST_EVENT_INFO_EXCEPTION, DEBUG_MODNAME_SYMBOL_FILE, DEBUG_MODULE_PARAMETERS,
+    DEBUG_MODULE_USER_MODE, DEBUG_OUTCTL_THIS_CLIENT, DEBUG_OUTPUT_NORMAL,
+    DEBUG_REGISTER_DESCRIPTION, DEBUG_REGISTER_SUB_REGISTER, DEBUG_SCOPE_GROUP_ALL,
+    DEBUG_STACK_FRAME, DEBUG_STATUS_BREAK, DEBUG_STATUS_GO, DEBUG_STATUS_GO_HANDLED,
+    DEBUG_STATUS_GO_NOT_HANDLED, DEBUG_STATUS_MASK, DEBUG_STATUS_NO_CHANGE,
+    DEBUG_STATUS_NO_DEBUGGEE, DEBUG_STATUS_REVERSE_GO, DEBUG_STATUS_REVERSE_STEP_BRANCH,
+    DEBUG_STATUS_REVERSE_STEP_INTO, DEBUG_STATUS_REVERSE_STEP_OVER, DEBUG_STATUS_STEP_BRANCH,
+    DEBUG_STATUS_STEP_INTO, DEBUG_STATUS_STEP_OVER, DEBUG_SYMBOL_IS_ARGUMENT,
+    DEBUG_SYMBOL_IS_LOCAL, DEBUG_SYMBOL_PARAMETERS, DEBUG_SYMINFO_IMAGEHLP_MODULEW64,
+    DEBUG_SYMTYPE_CODEVIEW, DEBUG_SYMTYPE_COFF, DEBUG_SYMTYPE_DEFERRED, DEBUG_SYMTYPE_DIA,
+    DEBUG_SYMTYPE_EXPORT, DEBUG_SYMTYPE_NONE, DEBUG_SYMTYPE_PDB, DEBUG_SYMTYPE_SYM,
     DEBUG_SYSOBJINFO_THREAD_BASIC_INFORMATION, DEBUG_TBINFO_AFFINITY, DEBUG_TBINFO_EXIT_STATUS,
     DEBUG_TBINFO_PRIORITY, DEBUG_TBINFO_PRIORITY_CLASS, DEBUG_TBINFO_START_OFFSET,
     DEBUG_TBINFO_TIMES, DEBUG_THREAD_BASIC_INFORMATION, DEBUG_VALUE, DEBUG_VALUE_FLOAT32,
@@ -50,7 +51,8 @@ use windows::Win32::System::Diagnostics::Debug::Extensions::{
 };
 use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_RECORD64, IMAGEHLP_MODULEW64};
 use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION64,
+    MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEM_RESERVE,
+    MEMORY_BASIC_INFORMATION64,
 };
 use windows::Win32::System::Variant::{VT_I4, VT_I8, VT_UI4, VT_UI8, VT_UNKNOWN, VariantClear};
 
@@ -1919,14 +1921,21 @@ struct AlignedMemoryInfo(MEMORY_BASIC_INFORMATION64);
 pub struct VirtualRegion {
     /// The first address of the run, which is at or below the address asked about.
     pub base: u64,
+    /// The first address of the allocation this run belongs to. Several adjacent runs with
+    /// different current protections may share it.
+    pub allocation_base: u64,
     /// Its length in bytes. Zero would mean the engine described nothing, and callers that act
     /// on a region have to check for it rather than assume a query that succeeded covers the
     /// address it was given.
     pub size: u64,
     pub state: VirtualState,
-    /// `PAGE_*` protection, verbatim. Meaningless on a [`VirtualState::Free`] run, and for
-    /// [`VirtualState::Reserved`] it is `AllocationProtect` rather than a page protection.
+    /// The allocation's original `PAGE_*` protection, verbatim. Meaningless on a
+    /// [`VirtualState::Free`] run.
+    pub allocation_protect: u32,
+    /// The run's current `PAGE_*` protection, verbatim. Meaningless on free or reserved runs.
     pub protect: u32,
+    /// Whether the pages are private, mapped or an image, when the target records it.
+    pub kind: VirtualKind,
 }
 
 impl VirtualRegion {
@@ -1985,6 +1994,61 @@ impl VirtualState {
             Self::Unknown(_) => None,
         }
     }
+}
+
+/// What backs one virtual-memory run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualKind {
+    /// No backing type was reported. This is the ordinary value for free address space.
+    None,
+    /// `MEM_PRIVATE`: pages private to the process.
+    Private,
+    /// `MEM_MAPPED`: a mapped view, whose file name is not part of `QueryVirtual`'s answer.
+    Mapped,
+    /// `MEM_IMAGE`: a mapped executable image.
+    Image,
+    /// A `Type` this build of the engine returned and this crate does not name.
+    Unknown(u32),
+}
+
+impl VirtualKind {
+    fn from_mem_type(kind: u32) -> Self {
+        match kind {
+            0 => Self::None,
+            _ if kind & MEM_PRIVATE.0 != 0 => Self::Private,
+            _ if kind & MEM_MAPPED.0 != 0 => Self::Mapped,
+            _ if kind & MEM_IMAGE.0 != 0 => Self::Image,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// DbgEng's basic facts for one user-mode system handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandleBasicInfo {
+    pub attributes: u32,
+    pub granted_access: u32,
+    pub handle_count: u32,
+    pub pointer_count: u32,
+}
+
+/// A name associated with a handle.
+#[derive(Debug)]
+pub enum HandleName {
+    /// The engine returned a non-empty name.
+    Present(String),
+    /// The basic record says the object carries no name.
+    Absent,
+    /// The basic record advertised a name, but the engine could not return it.
+    Unreadable(DbgEngError),
+}
+
+/// Typed DbgEng information for one handle in the selected user-mode process.
+#[derive(Debug)]
+pub struct HandleData {
+    pub basic: HandleBasicInfo,
+    pub type_name: HandleName,
+    pub object_name: HandleName,
 }
 
 /// How much of a bounded read to ask the engine for per `ReadVirtual`.
@@ -6221,10 +6285,83 @@ impl DebugEngine {
         })?;
         Ok(VirtualRegion {
             base: info.0.BaseAddress,
+            allocation_base: info.0.AllocationBase,
             size: info.0.RegionSize,
             state: VirtualState::from_mem_state(info.0.State.0),
+            allocation_protect: info.0.AllocationProtect.0,
             protect: info.0.Protect.0,
+            kind: VirtualKind::from_mem_type(info.0.Type.0),
         })
+    }
+
+    /// DbgEng's typed facts for one handle in the selected user-mode process.
+    ///
+    /// `ReadHandleData` does not enumerate handles and is not available on kernel targets. A
+    /// caller may get handle values from a live-local host snapshot or from an independently
+    /// recorded source, then use this operation for the target's type, name and access facts.
+    /// A dump answers only when it carries the corresponding handle data.
+    pub fn handle_data(&self, handle: u64) -> Result<HandleData, DbgEngError> {
+        let mut raw = DEBUG_HANDLE_DATA_BASIC::default();
+        let size = std::mem::size_of::<DEBUG_HANDLE_DATA_BASIC>() as u32;
+        unsafe {
+            self.dataspaces.ReadHandleData(
+                handle,
+                DEBUG_HANDLE_DATA_TYPE_BASIC,
+                Some((&mut raw as *mut DEBUG_HANDLE_DATA_BASIC).cast()),
+                size,
+                None,
+            )
+        }
+        .map_err(|source| DbgEngError::Context {
+            operation: format!("reading basic data for handle {handle:#x}"),
+            source,
+        })?;
+
+        Ok(HandleData {
+            basic: HandleBasicInfo {
+                attributes: raw.Attributes,
+                granted_access: raw.GrantedAccess,
+                handle_count: raw.HandleCount,
+                pointer_count: raw.PointerCount,
+            },
+            type_name: self.handle_name(
+                handle,
+                raw.TypeNameSize,
+                DEBUG_HANDLE_DATA_TYPE_TYPE_NAME_WIDE,
+                "type name",
+            ),
+            object_name: self.handle_name(
+                handle,
+                raw.ObjectNameSize,
+                DEBUG_HANDLE_DATA_TYPE_OBJECT_NAME_WIDE,
+                "object name",
+            ),
+        })
+    }
+
+    fn handle_name(&self, handle: u64, characters: u32, data_type: u32, what: &str) -> HandleName {
+        if characters <= 1 {
+            return HandleName::Absent;
+        }
+        let Some(bytes) = characters.checked_mul(std::mem::size_of::<u16>() as u32) else {
+            return HandleName::Unreadable(DbgEngError::BufferTooLarge(characters as usize));
+        };
+        let mut buffer = vec![0u16; characters as usize];
+        match unsafe {
+            self.dataspaces.ReadHandleData(
+                handle,
+                data_type,
+                Some(buffer.as_mut_ptr().cast()),
+                bytes,
+                None,
+            )
+        } {
+            Ok(()) => HandleName::Present(wide_to_string(&buffer)),
+            Err(source) => HandleName::Unreadable(DbgEngError::Context {
+                operation: format!("reading {what} for handle {handle:#x}"),
+                source,
+            }),
+        }
     }
 
     pub fn interrupted(&self) -> Result<bool, DbgEngError> {
@@ -11327,6 +11464,27 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn virtual_region_flags_keep_unknown_values_distinct() {
+        assert_eq!(
+            VirtualState::from_mem_state(MEM_COMMIT.0 | 0x10),
+            VirtualState::Committed
+        );
+        assert_eq!(
+            VirtualState::from_mem_state(0x4000_0000),
+            VirtualState::Unknown(0x4000_0000)
+        );
+        assert_eq!(VirtualKind::from_mem_type(0), VirtualKind::None);
+        assert_eq!(
+            VirtualKind::from_mem_type(MEM_IMAGE.0 | 0x10),
+            VirtualKind::Image
+        );
+        assert_eq!(
+            VirtualKind::from_mem_type(0x4000_0000),
+            VirtualKind::Unknown(0x4000_0000)
+        );
+    }
 
     #[test]
     fn an_evaluation_may_leave_only_trailing_whitespace() {
