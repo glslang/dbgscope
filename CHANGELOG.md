@@ -15,6 +15,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `DebugEngine::write_memory` reports partial virtual writes; `write_integer_register` preserves
+  the register's native integer width, rejects engine-declared subregisters, and returns readback;
+  and the typed event-filter APIs list, change, add, and remove DbgEng event and exception filters.
 - `DebugEngine::virtual_region` now returns allocation base/protection and the typed
   private/mapped/image backing kind in addition to the run's current state and protection.
 - `DebugEngine::handle_data` returns DbgEng's typed basic, type-name and object-name facts for one

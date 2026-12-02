@@ -20,12 +20,15 @@ use windows::Win32::System::Diagnostics::Debug::Extensions::{
     DEBUG_BREAK_IO, DEBUG_BREAK_READ, DEBUG_BREAK_WRITE, DEBUG_BREAKPOINT_CODE,
     DEBUG_BREAKPOINT_DATA, DEBUG_BREAKPOINT_DEFERRED, DEBUG_BREAKPOINT_ENABLED,
     DEBUG_BREAKPOINT_ONE_SHOT, DEBUG_CLASS_KERNEL, DEBUG_ENGOPT_INITIAL_BREAK,
-    DEBUG_EVENT_BREAKPOINT, DEBUG_EVENT_EXCEPTION, DEBUG_EXECUTE_ECHO, DEBUG_EXPR_MASM,
-    DEBUG_HANDLE_DATA_BASIC, DEBUG_HANDLE_DATA_TYPE_BASIC, DEBUG_HANDLE_DATA_TYPE_OBJECT_NAME_WIDE,
-    DEBUG_HANDLE_DATA_TYPE_TYPE_NAME_WIDE, DEBUG_INTERRUPT_ACTIVE, DEBUG_KERNEL_SMALL_DUMP,
-    DEBUG_LAST_EVENT_INFO_EXCEPTION, DEBUG_MODNAME_SYMBOL_FILE, DEBUG_MODULE_PARAMETERS,
-    DEBUG_MODULE_USER_MODE, DEBUG_OUTCTL_THIS_CLIENT, DEBUG_OUTPUT_NORMAL,
-    DEBUG_REGISTER_DESCRIPTION, DEBUG_REGISTER_SUB_REGISTER, DEBUG_SCOPE_GROUP_ALL,
+    DEBUG_EVENT_BREAKPOINT, DEBUG_EVENT_EXCEPTION, DEBUG_EXCEPTION_FILTER_PARAMETERS,
+    DEBUG_EXECUTE_ECHO, DEBUG_EXPR_MASM, DEBUG_FILTER_BREAK, DEBUG_FILTER_GO_HANDLED,
+    DEBUG_FILTER_GO_NOT_HANDLED, DEBUG_FILTER_IGNORE, DEBUG_FILTER_OUTPUT, DEBUG_FILTER_REMOVE,
+    DEBUG_FILTER_SECOND_CHANCE_BREAK, DEBUG_HANDLE_DATA_BASIC, DEBUG_HANDLE_DATA_TYPE_BASIC,
+    DEBUG_HANDLE_DATA_TYPE_OBJECT_NAME_WIDE, DEBUG_HANDLE_DATA_TYPE_TYPE_NAME_WIDE,
+    DEBUG_INTERRUPT_ACTIVE, DEBUG_KERNEL_SMALL_DUMP, DEBUG_LAST_EVENT_INFO_EXCEPTION,
+    DEBUG_MODNAME_SYMBOL_FILE, DEBUG_MODULE_PARAMETERS, DEBUG_MODULE_USER_MODE,
+    DEBUG_OUTCTL_THIS_CLIENT, DEBUG_OUTPUT_NORMAL, DEBUG_REGISTER_DESCRIPTION,
+    DEBUG_REGISTER_SUB_REGISTER, DEBUG_SCOPE_GROUP_ALL, DEBUG_SPECIFIC_FILTER_PARAMETERS,
     DEBUG_STACK_FRAME, DEBUG_STATUS_BREAK, DEBUG_STATUS_GO, DEBUG_STATUS_GO_HANDLED,
     DEBUG_STATUS_GO_NOT_HANDLED, DEBUG_STATUS_MASK, DEBUG_STATUS_NO_CHANGE,
     DEBUG_STATUS_NO_DEBUGGEE, DEBUG_STATUS_REVERSE_GO, DEBUG_STATUS_REVERSE_STEP_BRANCH,
@@ -36,13 +39,13 @@ use windows::Win32::System::Diagnostics::Debug::Extensions::{
     DEBUG_SYMTYPE_EXPORT, DEBUG_SYMTYPE_NONE, DEBUG_SYMTYPE_PDB, DEBUG_SYMTYPE_SYM,
     DEBUG_SYSOBJINFO_THREAD_BASIC_INFORMATION, DEBUG_TBINFO_AFFINITY, DEBUG_TBINFO_EXIT_STATUS,
     DEBUG_TBINFO_PRIORITY, DEBUG_TBINFO_PRIORITY_CLASS, DEBUG_TBINFO_START_OFFSET,
-    DEBUG_TBINFO_TIMES, DEBUG_THREAD_BASIC_INFORMATION, DEBUG_VALUE, DEBUG_VALUE_FLOAT32,
-    DEBUG_VALUE_FLOAT64, DEBUG_VALUE_FLOAT80, DEBUG_VALUE_FLOAT82, DEBUG_VALUE_FLOAT128,
-    DEBUG_VALUE_INT8, DEBUG_VALUE_INT16, DEBUG_VALUE_INT32, DEBUG_VALUE_INT64,
-    DEBUG_VALUE_VECTOR64, DEBUG_VALUE_VECTOR128, DebugConnectWide, IDebugAdvanced2,
-    IDebugBreakpoint2, IDebugClient6, IDebugControl4, IDebugDataSpaces4,
-    IDebugEventContextCallbacks, IDebugOutputCallbacks, IDebugRegisters, IDebugSymbolGroup2,
-    IDebugSymbols3, IDebugSystemObjects,
+    DEBUG_TBINFO_TIMES, DEBUG_THREAD_BASIC_INFORMATION, DEBUG_VALUE, DEBUG_VALUE_0,
+    DEBUG_VALUE_0_0, DEBUG_VALUE_FLOAT32, DEBUG_VALUE_FLOAT64, DEBUG_VALUE_FLOAT80,
+    DEBUG_VALUE_FLOAT82, DEBUG_VALUE_FLOAT128, DEBUG_VALUE_INT8, DEBUG_VALUE_INT16,
+    DEBUG_VALUE_INT32, DEBUG_VALUE_INT64, DEBUG_VALUE_VECTOR64, DEBUG_VALUE_VECTOR128,
+    DebugConnectWide, IDebugAdvanced2, IDebugBreakpoint2, IDebugClient6, IDebugControl4,
+    IDebugDataSpaces4, IDebugEventContextCallbacks, IDebugOutputCallbacks, IDebugRegisters,
+    IDebugSymbolGroup2, IDebugSymbols3, IDebugSystemObjects,
 };
 // The debugger data model, for what TTD publishes there and nowhere else: a replay's position.
 use windows::Win32::System::Diagnostics::Debug::Extensions::{
@@ -265,6 +268,9 @@ pub enum DbgEngError {
     #[error("register `{name}`: {reason}")]
     Register { name: String, reason: &'static str },
 
+    #[error("invalid event filter: {0}")]
+    InvalidEventFilter(String),
+
     #[error("{operation} failed: {source}")]
     Context {
         operation: String,
@@ -277,6 +283,22 @@ pub enum DbgEngError {
         address: u64,
         requested: usize,
         actual: usize,
+    },
+
+    /// `WriteVirtual` failed after reporting that it had already changed part of the range.
+    ///
+    /// The count is evidence, not a promise that bytes beyond it were untouched: once DbgEng
+    /// returns a failure only a readback can establish the target's final state. Keeping it in the
+    /// error still prevents a caller from reporting this as a mutation that never began.
+    #[error(
+        "virtual write at {address:#x} failed after writing {written} of {requested} bytes: {source}"
+    )]
+    MemoryWriteFailed {
+        address: u64,
+        requested: usize,
+        written: usize,
+        #[source]
+        source: windows::core::Error,
     },
 
     #[error("requested debugger buffer is too large: {0} bytes")]
@@ -1886,6 +1908,23 @@ pub struct MemoryRead {
     pub cut_short: Option<Interruption>,
 }
 
+/// What one [`DebugEngine::write_memory`] call changed.
+///
+/// DbgEng may return success after writing only a prefix. That is a successful engine call but
+/// not a complete mutation, so the count is part of the ordinary answer rather than hidden in an
+/// error or rounded up to the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryWrite {
+    pub requested: usize,
+    pub written: usize,
+}
+
+impl MemoryWrite {
+    pub fn complete(self) -> bool {
+        self.written == self.requested
+    }
+}
+
 /// What a bounded [`DebugEngine::reload_symbols_bounded`] did.
 ///
 /// A struct rather than a bare `Option`, for the reason [`CommandRun`] is one: `Ok(None)` would
@@ -2240,6 +2279,35 @@ impl RegisterValue {
     }
 }
 
+/// Builds the exact integer `DEBUG_VALUE` a register declared, refusing a value that would be
+/// narrowed. Supplying the destination's own tag avoids the conversion `SetValue` otherwise
+/// performs when its input type differs.
+fn integer_debug_value(kind: u32, value: u64) -> Result<DEBUG_VALUE, &'static str> {
+    let anonymous = match kind {
+        DEBUG_VALUE_INT8 => DEBUG_VALUE_0 {
+            I8: u8::try_from(value).map_err(|_| "the value does not fit its 8-bit width")?,
+        },
+        DEBUG_VALUE_INT16 => DEBUG_VALUE_0 {
+            I16: u16::try_from(value).map_err(|_| "the value does not fit its 16-bit width")?,
+        },
+        DEBUG_VALUE_INT32 => DEBUG_VALUE_0 {
+            I32: u32::try_from(value).map_err(|_| "the value does not fit its 32-bit width")?,
+        },
+        DEBUG_VALUE_INT64 => DEBUG_VALUE_0 {
+            Anonymous: DEBUG_VALUE_0_0 {
+                I64: value,
+                ..Default::default()
+            },
+        },
+        _ => return Err("it holds no integer"),
+    };
+    Ok(DEBUG_VALUE {
+        Anonymous: anonymous,
+        Type: kind,
+        ..Default::default()
+    })
+}
+
 /// What the engine says a register **is**, as distinct from what it currently holds.
 ///
 /// [`DebugEngine::register_values`] reports one field of this — [`Register::subregister`], the
@@ -2277,6 +2345,104 @@ pub struct Register {
     /// within `rax`, `al` within `ax`. Reported rather than filtered because which of the two a
     /// caller wants depends entirely on what they are doing.
     pub subregister: bool,
+}
+
+/// One integer register mutation, read before and after the engine accepted it.
+///
+/// The readback is deliberately part of the primitive. `IDebugRegisters::SetValue` may convert
+/// its input to the target register's type; this API supplies that exact type and then reports
+/// what the engine actually retained rather than treating the requested value as evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegisterWrite {
+    pub previous: u64,
+    pub requested: u64,
+    pub observed: u64,
+}
+
+/// Which of DbgEng's three event-filter ranges an entry occupies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventFilterKind {
+    SpecificEvent,
+    SpecificException,
+    ArbitraryException,
+}
+
+/// What DbgEng does when a filtered event arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventFilterExecution {
+    Break,
+    SecondChanceBreak,
+    Output,
+    Ignore,
+    /// Valid only when removing an arbitrary exception filter.
+    Remove,
+    Unknown(u32),
+}
+
+impl EventFilterExecution {
+    pub fn from_raw(raw: u32) -> Self {
+        match raw {
+            DEBUG_FILTER_BREAK => Self::Break,
+            DEBUG_FILTER_SECOND_CHANCE_BREAK => Self::SecondChanceBreak,
+            DEBUG_FILTER_OUTPUT => Self::Output,
+            DEBUG_FILTER_IGNORE => Self::Ignore,
+            DEBUG_FILTER_REMOVE => Self::Remove,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub fn raw(self) -> u32 {
+        match self {
+            Self::Break => DEBUG_FILTER_BREAK,
+            Self::SecondChanceBreak => DEBUG_FILTER_SECOND_CHANCE_BREAK,
+            Self::Output => DEBUG_FILTER_OUTPUT,
+            Self::Ignore => DEBUG_FILTER_IGNORE,
+            Self::Remove => DEBUG_FILTER_REMOVE,
+            Self::Unknown(raw) => raw,
+        }
+    }
+}
+
+/// Whether execution continues as though an exception was handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventFilterContinuation {
+    Handled,
+    NotHandled,
+    Unknown(u32),
+}
+
+impl EventFilterContinuation {
+    pub fn from_raw(raw: u32) -> Self {
+        match raw {
+            DEBUG_FILTER_GO_HANDLED => Self::Handled,
+            DEBUG_FILTER_GO_NOT_HANDLED => Self::NotHandled,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub fn raw(self) -> u32 {
+        match self {
+            Self::Handled => DEBUG_FILTER_GO_HANDLED,
+            Self::NotHandled => DEBUG_FILTER_GO_NOT_HANDLED,
+            Self::Unknown(raw) => raw,
+        }
+    }
+}
+
+/// One entry in DbgEng's event-filter table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventFilter {
+    /// The global filter index used by the text, command and specific-event APIs.
+    pub index: u32,
+    pub kind: EventFilterKind,
+    pub name: String,
+    /// Present for both built-in and caller-added exception filters.
+    pub exception_code: Option<u32>,
+    pub execution: EventFilterExecution,
+    pub continuation: EventFilterContinuation,
+    pub command: Option<String>,
+    pub second_command: Option<String>,
+    pub argument: Option<String>,
 }
 
 /// How much symbol information the engine has for a module — the `lm` "symbols" column.
@@ -5319,6 +5485,44 @@ impl DebugEngine {
         }
 
         Ok(buffer)
+    }
+
+    /// Writes one contiguous target virtual-memory range and reports exactly how much changed.
+    ///
+    /// A successful `WriteVirtual` is allowed to write only a prefix, so completion is an explicit
+    /// property of [`MemoryWrite`] rather than implied by `Ok`. This call does no readback and no
+    /// compare-and-swap check: those are policy for the owner of the debug session, which may need
+    /// to bind the write to a saved process/thread context before either read.
+    pub fn write_memory(&self, address: u64, bytes: &[u8]) -> Result<MemoryWrite, DbgEngError> {
+        let requested = bytes.len();
+        let requested_u32 =
+            u32::try_from(requested).map_err(|_| DbgEngError::BufferTooLarge(requested))?;
+        if bytes.is_empty() {
+            return Ok(MemoryWrite {
+                requested: 0,
+                written: 0,
+            });
+        }
+
+        let mut written = 0u32;
+        unsafe {
+            self.dataspaces.WriteVirtual(
+                address,
+                bytes.as_ptr().cast(),
+                requested_u32,
+                Some(&mut written),
+            )
+        }
+        .map_err(|source| DbgEngError::MemoryWriteFailed {
+            address,
+            requested,
+            written: written as usize,
+            source,
+        })?;
+        Ok(MemoryWrite {
+            requested,
+            written: written as usize,
+        })
     }
 
     /// Like [`Self::read_memory`], but **bounded**: the range is read a page at a time and the
@@ -8428,6 +8632,103 @@ impl DebugEngine {
         }
     }
 
+    /// Writes one full integer register by name and reads it back.
+    ///
+    /// Engine-declared subregisters (`eax`, `al`, and their equivalents) are rejected because a
+    /// caller asking to mutate storage should name the storage, not a view whose write/extension
+    /// rules vary by architecture. Some architectures expose additional aliases without setting
+    /// `DEBUG_REGISTER_SUB_REGISTER`; a higher-level API promising an architecture-specific
+    /// namespace must reject those aliases too.
+    pub fn write_integer_register(
+        &self,
+        name: &str,
+        requested: u64,
+    ) -> Result<RegisterWrite, DbgEngError> {
+        let registers: IDebugRegisters =
+            self.client.cast().map_err(|source| DbgEngError::Context {
+                operation: "obtaining the register interface".into(),
+                source,
+            })?;
+        let name_c = CString::new(name).map_err(|_| DbgEngError::Register {
+            name: name.to_string(),
+            reason: "the name contains a NUL",
+        })?;
+        let index = unsafe { registers.GetIndexByName(PCSTR::from_raw(name_c.as_ptr().cast())) }
+            .map_err(|source| DbgEngError::Context {
+                operation: format!("looking up register `{name}`"),
+                source,
+            })?;
+
+        let mut description = DEBUG_REGISTER_DESCRIPTION::default();
+        unsafe { registers.GetDescription(index, None, None, Some(&mut description)) }.map_err(
+            |source| DbgEngError::Context {
+                operation: format!("describing register `{name}`"),
+                source,
+            },
+        )?;
+        if description.Flags & DEBUG_REGISTER_SUB_REGISTER != 0 {
+            return Err(DbgEngError::Register {
+                name: name.to_string(),
+                reason: "it is a subregister; name its full register",
+            });
+        }
+
+        let mut previous_raw = DEBUG_VALUE::default();
+        unsafe { registers.GetValue(index, &mut previous_raw) }.map_err(|source| {
+            DbgEngError::Context {
+                operation: format!("reading register `{name}` before writing it"),
+                source,
+            }
+        })?;
+        let previous = match RegisterValue::decode(&previous_raw) {
+            RegisterValue::Int(value) => value,
+            RegisterValue::Unavailable => {
+                return Err(DbgEngError::Register {
+                    name: name.to_string(),
+                    reason: "the engine holds no value for it",
+                });
+            }
+            RegisterValue::Float(_) | RegisterValue::Bytes(_) => {
+                return Err(DbgEngError::Register {
+                    name: name.to_string(),
+                    reason: "it holds no integer",
+                });
+            }
+        };
+        let value = integer_debug_value(previous_raw.Type, requested).map_err(|reason| {
+            DbgEngError::Register {
+                name: name.to_string(),
+                reason,
+            }
+        })?;
+        unsafe { registers.SetValue(index, &value) }.map_err(|source| DbgEngError::Context {
+            operation: format!("writing register `{name}`"),
+            source,
+        })?;
+
+        let mut observed_raw = DEBUG_VALUE::default();
+        unsafe { registers.GetValue(index, &mut observed_raw) }.map_err(|source| {
+            DbgEngError::Context {
+                operation: format!("reading register `{name}` after writing it"),
+                source,
+            }
+        })?;
+        let observed = match RegisterValue::decode(&observed_raw) {
+            RegisterValue::Int(value) => value,
+            RegisterValue::Unavailable | RegisterValue::Float(_) | RegisterValue::Bytes(_) => {
+                return Err(DbgEngError::Register {
+                    name: name.to_string(),
+                    reason: "its readback is not an integer",
+                });
+            }
+        };
+        Ok(RegisterWrite {
+            previous,
+            requested,
+            observed,
+        })
+    }
+
     /// Every register's **description**, without reading a value for any of them.
     ///
     /// The same enumeration [`Self::register_values`] performs, minus the per-register `GetValue`
@@ -8471,6 +8772,285 @@ impl DebugEngine {
             });
         }
         Ok(out)
+    }
+
+    /// Lists the debugger's specific-event, built-in exception and arbitrary-exception filters.
+    ///
+    /// The indexes are DbgEng's global indexes: specific events first, then specific exceptions,
+    /// then caller-added exceptions. Exception codes are also returned because they are the stable
+    /// mutation key; adding or removing an arbitrary exception renumbers the indexes after it.
+    pub fn event_filters(&self) -> Result<Vec<EventFilter>, DbgEngError> {
+        let mut specific_events = 0u32;
+        let mut specific_exceptions = 0u32;
+        let mut arbitrary_exceptions = 0u32;
+        unsafe {
+            self.control.GetNumberEventFilters(
+                &mut specific_events,
+                &mut specific_exceptions,
+                &mut arbitrary_exceptions,
+            )
+        }
+        .map_err(|source| DbgEngError::Context {
+            operation: "counting event filters".into(),
+            source,
+        })?;
+        let exception_count = specific_exceptions
+            .checked_add(arbitrary_exceptions)
+            .ok_or_else(|| {
+                DbgEngError::InvalidEventFilter("the exception-filter count overflowed".into())
+            })?;
+        let total = specific_events
+            .checked_add(exception_count)
+            .ok_or_else(|| DbgEngError::InvalidEventFilter("the filter count overflowed".into()))?;
+
+        let mut event_params =
+            vec![DEBUG_SPECIFIC_FILTER_PARAMETERS::default(); specific_events as usize];
+        if !event_params.is_empty() {
+            unsafe {
+                self.control
+                    .GetSpecificFilterParameters(0, &mut event_params)
+            }
+            .map_err(|source| DbgEngError::Context {
+                operation: "reading specific-event filters".into(),
+                source,
+            })?;
+        }
+        let mut exception_params =
+            vec![DEBUG_EXCEPTION_FILTER_PARAMETERS::default(); exception_count as usize];
+        if !exception_params.is_empty() {
+            // With no code array, `Start` is the global event-filter index, not an index into the
+            // exception-only slice. Microsoft's event-filter contract puts the first exception at
+            // `specific_events`, which is why this does not start at zero.
+            unsafe {
+                self.control.GetExceptionFilterParameters(
+                    exception_count,
+                    None,
+                    specific_events,
+                    exception_params.as_mut_ptr(),
+                )
+            }
+            .map_err(|source| DbgEngError::Context {
+                operation: "reading exception filters".into(),
+                source,
+            })?;
+        }
+
+        let optional = |text: String| (!text.is_empty()).then_some(text);
+        let mut out = Vec::with_capacity(total as usize);
+        for index in 0..total {
+            let name = match read_engine_wide_string(|buffer, size| unsafe {
+                self.control.GetEventFilterTextWide(index, buffer, size)
+            }) {
+                Ok(name) => name,
+                // Caller-added exceptions have a code but no engine-owned descriptive text. The
+                // text getter reports `E_NOINTERFACE` for that range instead of an empty string.
+                Err(source)
+                    if index >= specific_events + specific_exceptions
+                        && source.code() == E_NOINTERFACE =>
+                {
+                    String::new()
+                }
+                Err(source) => {
+                    return Err(DbgEngError::Context {
+                        operation: format!("reading event-filter {index} text"),
+                        source,
+                    });
+                }
+            };
+            let command = optional(
+                read_engine_wide_string(|buffer, size| unsafe {
+                    self.control.GetEventFilterCommandWide(index, buffer, size)
+                })
+                .map_err(|source| DbgEngError::Context {
+                    operation: format!("reading event-filter {index} command"),
+                    source,
+                })?,
+            );
+
+            if index < specific_events {
+                let params = event_params[index as usize];
+                // Only five specific-event kinds accept arguments. The getter reports
+                // `E_INVALIDARG` for every other kind rather than returning an empty string, so
+                // that status is the typed absence and every other failure remains a failure.
+                let argument = match read_engine_wide_string(|buffer, size| unsafe {
+                    self.control
+                        .GetSpecificFilterArgumentWide(index, buffer, size)
+                }) {
+                    Ok(argument) => optional(argument),
+                    Err(source) if source.code() == E_INVALIDARG => None,
+                    Err(source) => {
+                        return Err(DbgEngError::Context {
+                            operation: format!("reading specific-event filter {index} argument"),
+                            source,
+                        });
+                    }
+                };
+                out.push(EventFilter {
+                    index,
+                    kind: EventFilterKind::SpecificEvent,
+                    name,
+                    exception_code: None,
+                    execution: EventFilterExecution::from_raw(params.ExecutionOption),
+                    continuation: EventFilterContinuation::from_raw(params.ContinueOption),
+                    command,
+                    second_command: None,
+                    argument,
+                });
+                continue;
+            }
+
+            let params = exception_params[(index - specific_events) as usize];
+            let second_command = optional(
+                read_engine_wide_string(|buffer, size| unsafe {
+                    self.control
+                        .GetExceptionFilterSecondCommandWide(index, buffer, size)
+                })
+                .map_err(|source| DbgEngError::Context {
+                    operation: format!("reading exception filter {index} second command"),
+                    source,
+                })?,
+            );
+            out.push(EventFilter {
+                index,
+                kind: if index < specific_events + specific_exceptions {
+                    EventFilterKind::SpecificException
+                } else {
+                    EventFilterKind::ArbitraryException
+                },
+                name,
+                exception_code: Some(params.ExceptionCode),
+                execution: EventFilterExecution::from_raw(params.ExecutionOption),
+                continuation: EventFilterContinuation::from_raw(params.ContinueOption),
+                command,
+                second_command,
+                argument: None,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Changes one built-in event filter by its global index and returns its readback.
+    pub fn set_specific_event_filter(
+        &self,
+        index: u32,
+        execution: EventFilterExecution,
+        continuation: EventFilterContinuation,
+    ) -> Result<EventFilter, DbgEngError> {
+        if matches!(
+            execution,
+            EventFilterExecution::Remove | EventFilterExecution::Unknown(_)
+        ) {
+            return Err(DbgEngError::InvalidEventFilter(
+                "specific events cannot be removed or assigned an unknown execution option".into(),
+            ));
+        }
+        if matches!(continuation, EventFilterContinuation::Unknown(_)) {
+            return Err(DbgEngError::InvalidEventFilter(
+                "a filter cannot be assigned an unknown continuation option".into(),
+            ));
+        }
+        let held = self.event_filters()?;
+        if !held
+            .iter()
+            .any(|filter| filter.index == index && filter.kind == EventFilterKind::SpecificEvent)
+        {
+            return Err(DbgEngError::InvalidEventFilter(format!(
+                "index {index} is not a specific-event filter"
+            )));
+        }
+
+        let mut params = [DEBUG_SPECIFIC_FILTER_PARAMETERS::default()];
+        unsafe { self.control.GetSpecificFilterParameters(index, &mut params) }.map_err(
+            |source| DbgEngError::Context {
+                operation: format!("reading specific-event filter {index} before changing it"),
+                source,
+            },
+        )?;
+        params[0].ExecutionOption = execution.raw();
+        params[0].ContinueOption = continuation.raw();
+        unsafe { self.control.SetSpecificFilterParameters(index, &params) }.map_err(|source| {
+            DbgEngError::Context {
+                operation: format!("changing specific-event filter {index}"),
+                source,
+            }
+        })?;
+        self.event_filters()?
+            .into_iter()
+            .find(|filter| filter.index == index)
+            .ok_or_else(|| {
+                DbgEngError::InvalidEventFilter(format!(
+                    "specific-event filter {index} disappeared after mutation"
+                ))
+            })
+    }
+
+    /// Adds or changes an exception filter by exception code and returns its readback.
+    ///
+    /// [`EventFilterExecution::Remove`] removes an arbitrary filter and returns `None`. Built-in
+    /// exception filters cannot be removed. A non-removal for an unknown code creates an
+    /// arbitrary filter, which is how the debugger's `sxe`/`sxd` family grows this table.
+    pub fn set_exception_filter(
+        &self,
+        exception_code: u32,
+        execution: EventFilterExecution,
+        continuation: EventFilterContinuation,
+    ) -> Result<Option<EventFilter>, DbgEngError> {
+        if matches!(execution, EventFilterExecution::Unknown(_)) {
+            return Err(DbgEngError::InvalidEventFilter(
+                "an exception cannot be assigned an unknown execution option".into(),
+            ));
+        }
+        if matches!(continuation, EventFilterContinuation::Unknown(_)) {
+            return Err(DbgEngError::InvalidEventFilter(
+                "an exception cannot be assigned an unknown continuation option".into(),
+            ));
+        }
+        let before = self.event_filters()?;
+        let previous = before
+            .iter()
+            .find(|filter| filter.exception_code == Some(exception_code));
+        if execution == EventFilterExecution::Remove {
+            match previous.map(|filter| filter.kind) {
+                Some(EventFilterKind::ArbitraryException) => {}
+                Some(EventFilterKind::SpecificException) => {
+                    return Err(DbgEngError::InvalidEventFilter(format!(
+                        "built-in exception {exception_code:#010x} cannot be removed"
+                    )));
+                }
+                Some(EventFilterKind::SpecificEvent) => unreachable!(),
+                None => return Ok(None),
+            }
+        }
+
+        let params = [DEBUG_EXCEPTION_FILTER_PARAMETERS {
+            ExecutionOption: execution.raw(),
+            ContinueOption: continuation.raw(),
+            ExceptionCode: exception_code,
+            ..Default::default()
+        }];
+        unsafe { self.control.SetExceptionFilterParameters(&params) }.map_err(|source| {
+            DbgEngError::Context {
+                operation: format!("changing exception filter {exception_code:#010x}"),
+                source,
+            }
+        })?;
+        let after = self.event_filters()?;
+        let readback = after
+            .into_iter()
+            .find(|filter| filter.exception_code == Some(exception_code));
+        if execution == EventFilterExecution::Remove {
+            if readback.is_some() {
+                return Err(DbgEngError::InvalidEventFilter(format!(
+                    "exception filter {exception_code:#010x} remained after removal"
+                )));
+            }
+            return Ok(None);
+        }
+        readback.map(Some).ok_or_else(|| {
+            DbgEngError::InvalidEventFilter(format!(
+                "exception filter {exception_code:#010x} disappeared after mutation"
+            ))
+        })
     }
 
     /// The current thread's position in a **TTD trace**, or `None` when the target is not one.
@@ -11464,6 +12044,59 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn test_memory_write_completion_is_never_inferred_from_success() {
+        assert!(
+            MemoryWrite {
+                requested: 4,
+                written: 4,
+            }
+            .complete()
+        );
+        assert!(
+            !MemoryWrite {
+                requested: 4,
+                written: 3,
+            }
+            .complete()
+        );
+    }
+
+    #[test]
+    fn test_integer_register_values_keep_the_declared_width() {
+        let byte = integer_debug_value(DEBUG_VALUE_INT8, 0xa5).expect("a byte fits");
+        assert_eq!(byte.Type, DEBUG_VALUE_INT8);
+        // SAFETY: `integer_debug_value` set the arm named by `Type` immediately above.
+        assert_eq!(unsafe { byte.Anonymous.I8 }, 0xa5);
+
+        let wide = integer_debug_value(DEBUG_VALUE_INT64, u64::MAX).expect("u64 fits");
+        assert_eq!(wide.Type, DEBUG_VALUE_INT64);
+        // SAFETY: `integer_debug_value` set the arm named by `Type` immediately above.
+        assert_eq!(unsafe { wide.Anonymous.Anonymous.I64 }, u64::MAX);
+        assert!(matches!(
+            integer_debug_value(DEBUG_VALUE_INT16, 0x1_0000),
+            Err("the value does not fit its 16-bit width")
+        ));
+        assert!(matches!(
+            integer_debug_value(DEBUG_VALUE_FLOAT64, 1),
+            Err("it holds no integer")
+        ));
+    }
+
+    #[test]
+    fn test_event_filter_options_preserve_values_this_build_does_not_name() {
+        assert_eq!(
+            EventFilterExecution::from_raw(0x55),
+            EventFilterExecution::Unknown(0x55)
+        );
+        assert_eq!(EventFilterExecution::Unknown(0x55).raw(), 0x55);
+        assert_eq!(
+            EventFilterContinuation::from_raw(0x66),
+            EventFilterContinuation::Unknown(0x66)
+        );
+        assert_eq!(EventFilterContinuation::Unknown(0x66).raw(), 0x66);
+    }
 
     #[test]
     fn virtual_region_flags_keep_unknown_values_distinct() {
