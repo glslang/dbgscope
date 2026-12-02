@@ -90,8 +90,8 @@ fn filters(engine: &DebugEngine) -> Result<(), Box<dyn Error>> {
 
 fn memory(engine: &DebugEngine) -> Result<(), Box<dyn Error>> {
     let stack = engine
-        .integer_register("sp")
-        .or_else(|_| engine.integer_register("rsp"))?;
+        .integer_register("rsp")
+        .or_else(|_| engine.integer_register("sp"))?;
     let before = engine.read_memory(stack, 8)?;
     let mut requested = before.clone();
     requested[0] ^= 0x5a;
