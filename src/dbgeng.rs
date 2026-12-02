@@ -1423,6 +1423,34 @@ pub struct MasmEvaluation {
     pub value: u64,
 }
 
+/// One exact-symbol resolution, including DbgEng's ambiguity signal.
+///
+/// `IDebugSymbols::GetOffsetByNameWide` returns `S_FALSE` when an unqualified name matched more
+/// than one loaded module. The offset is still usable as one candidate, but it is not a unique
+/// answer and a caller must qualify the name before treating it as exact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExactSymbol {
+    pub offset: u64,
+    pub ambiguous: bool,
+}
+
+fn exact_symbol_from_status(
+    status: HRESULT,
+    offset: u64,
+) -> Result<ExactSymbol, windows::core::Error> {
+    match status {
+        S_OK => Ok(ExactSymbol {
+            offset,
+            ambiguous: false,
+        }),
+        S_FALSE => Ok(ExactSymbol {
+            offset,
+            ambiguous: true,
+        }),
+        status => Err(windows::core::Error::from_hresult(status)),
+    }
+}
+
 /// One name returned by DbgEng's wildcard symbol matcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymbolMatch {
@@ -5403,19 +5431,27 @@ impl DebugEngine {
         evaluated
     }
 
-    /// Resolves an exact symbol name under a caller-supplied deadline.
+    /// Resolves an exact symbol name under a caller-supplied deadline, preserving whether DbgEng
+    /// found more than one match for an unqualified name.
     pub fn symbol_offset_bounded(
         &self,
         name: &str,
         timeout_ms: u32,
-    ) -> Result<Bounded<u64>, DbgEngError> {
+    ) -> Result<Bounded<ExactSymbol>, DbgEngError> {
         let name = to_wide(name);
         self.bounded_symbol_call(timeout_ms, || {
-            unsafe {
-                self.symbols
-                    .GetOffsetByNameWide(PCWSTR::from_raw(name.as_ptr()))
-            }
-            .map_err(|source| DbgEngError::Context {
+            let mut offset = 0u64;
+            // The generated wrapper maps every success HRESULT to `Ok(offset)`, erasing the
+            // `S_FALSE` that says an unqualified name is ambiguous. Read the status through the
+            // vtable just as `interrupted` does for `GetInterrupt`.
+            let status = unsafe {
+                (Interface::vtable(&self.symbols).GetOffsetByNameWide)(
+                    Interface::as_raw(&self.symbols),
+                    PCWSTR::from_raw(name.as_ptr()),
+                    &mut offset,
+                )
+            };
+            exact_symbol_from_status(status, offset).map_err(|source| DbgEngError::Context {
                 operation: "resolving an exact symbol".into(),
                 source,
             })
@@ -11212,6 +11248,30 @@ mod tests {
         let expression = to_wide("1 + unresolved");
         assert!(!expression_tail_is_whitespace(&expression, 1));
         assert!(!expression_tail_is_whitespace(&expression, u32::MAX));
+    }
+
+    #[test]
+    fn test_an_exact_symbol_keeps_the_engine_ambiguity_signal() {
+        assert_eq!(
+            exact_symbol_from_status(S_OK, 0x1234).expect("S_OK is a unique match"),
+            ExactSymbol {
+                offset: 0x1234,
+                ambiguous: false,
+            }
+        );
+        assert_eq!(
+            exact_symbol_from_status(S_FALSE, 0x5678).expect("S_FALSE still carries one match"),
+            ExactSymbol {
+                offset: 0x5678,
+                ambiguous: true,
+            }
+        );
+        assert_eq!(
+            exact_symbol_from_status(E_INVALIDARG, 0)
+                .expect_err("a failing HRESULT was accepted")
+                .code(),
+            E_INVALIDARG
+        );
     }
 
     /// The two predicates over `GetDebuggeeType`'s pair, against the qualifiers DbgEng defines.
