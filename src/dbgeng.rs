@@ -2473,6 +2473,40 @@ pub struct EventFilter {
     pub argument: Option<String>,
 }
 
+/// The observable result of an accepted event-filter mutation.
+///
+/// Once DbgEng accepts `SetSpecificFilterParameters` or `SetExceptionFilterParameters`, a later
+/// inventory failure cannot honestly turn the mutation into an error. `filter` is the matching
+/// post-mutation row when it could be read; `readback_error` explains an unavailable or
+/// contradictory readback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventFilterWrite {
+    pub filter: Option<EventFilter>,
+    pub readback_error: Option<String>,
+}
+
+fn event_filter_readback(
+    readback: Result<Vec<EventFilter>, DbgEngError>,
+    mut matches: impl FnMut(&EventFilter) -> bool,
+    expected_present: bool,
+    mismatch: String,
+) -> EventFilterWrite {
+    match readback {
+        Ok(filters) => {
+            let filter = filters.into_iter().find(|filter| matches(filter));
+            let readback_error = (filter.is_some() != expected_present).then_some(mismatch);
+            EventFilterWrite {
+                filter,
+                readback_error,
+            }
+        }
+        Err(error) => EventFilterWrite {
+            filter: None,
+            readback_error: Some(error.to_string()),
+        },
+    }
+}
+
 /// How much symbol information the engine has for a module — the `lm` "symbols" column.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SymbolKind {
@@ -8950,13 +8984,13 @@ impl DebugEngine {
         Ok(out)
     }
 
-    /// Changes one built-in event filter by its global index and returns its readback.
+    /// Changes one built-in event filter by its global index and returns its readback evidence.
     pub fn set_specific_event_filter(
         &self,
         index: u32,
         execution: EventFilterExecution,
         continuation: EventFilterContinuation,
-    ) -> Result<EventFilter, DbgEngError> {
+    ) -> Result<EventFilterWrite, DbgEngError> {
         if matches!(
             execution,
             EventFilterExecution::Remove | EventFilterExecution::Unknown(_)
@@ -8995,27 +9029,26 @@ impl DebugEngine {
                 source,
             }
         })?;
-        self.event_filters()?
-            .into_iter()
-            .find(|filter| filter.index == index)
-            .ok_or_else(|| {
-                DbgEngError::InvalidEventFilter(format!(
-                    "specific-event filter {index} disappeared after mutation"
-                ))
-            })
+        Ok(event_filter_readback(
+            self.event_filters(),
+            |filter| filter.index == index && filter.kind == EventFilterKind::SpecificEvent,
+            true,
+            format!("specific-event filter {index} disappeared after mutation"),
+        ))
     }
 
-    /// Adds or changes an exception filter by exception code and returns its readback.
+    /// Adds or changes an exception filter by exception code and returns its readback evidence.
     ///
-    /// [`EventFilterExecution::Remove`] removes an arbitrary filter and returns `None`. Built-in
-    /// exception filters cannot be removed. A non-removal for an unknown code creates an
-    /// arbitrary filter, which is how the debugger's `sxe`/`sxd` family grows this table.
+    /// [`EventFilterExecution::Remove`] removes an arbitrary filter; a confirmed removal has no
+    /// [`EventFilterWrite::filter`]. Built-in exception filters cannot be removed. A non-removal
+    /// for an unknown code creates an arbitrary filter, which is how the debugger's `sxe`/`sxd`
+    /// family grows this table.
     pub fn set_exception_filter(
         &self,
         exception_code: u32,
         execution: EventFilterExecution,
         continuation: EventFilterContinuation,
-    ) -> Result<Option<EventFilter>, DbgEngError> {
+    ) -> Result<EventFilterWrite, DbgEngError> {
         if matches!(execution, EventFilterExecution::Unknown(_)) {
             return Err(DbgEngError::InvalidEventFilter(
                 "an exception cannot be assigned an unknown execution option".into(),
@@ -9039,7 +9072,12 @@ impl DebugEngine {
                     )));
                 }
                 Some(EventFilterKind::SpecificEvent) => unreachable!(),
-                None => return Ok(None),
+                None => {
+                    return Ok(EventFilterWrite {
+                        filter: None,
+                        readback_error: None,
+                    });
+                }
             }
         }
 
@@ -9055,23 +9093,17 @@ impl DebugEngine {
                 source,
             }
         })?;
-        let after = self.event_filters()?;
-        let readback = after
-            .into_iter()
-            .find(|filter| filter.exception_code == Some(exception_code));
-        if execution == EventFilterExecution::Remove {
-            if readback.is_some() {
-                return Err(DbgEngError::InvalidEventFilter(format!(
-                    "exception filter {exception_code:#010x} remained after removal"
-                )));
-            }
-            return Ok(None);
-        }
-        readback.map(Some).ok_or_else(|| {
-            DbgEngError::InvalidEventFilter(format!(
-                "exception filter {exception_code:#010x} disappeared after mutation"
-            ))
-        })
+        let removing = execution == EventFilterExecution::Remove;
+        Ok(event_filter_readback(
+            self.event_filters(),
+            |filter| filter.exception_code == Some(exception_code),
+            !removing,
+            if removing {
+                format!("exception filter {exception_code:#010x} remained after removal")
+            } else {
+                format!("exception filter {exception_code:#010x} disappeared after mutation")
+            },
+        ))
     }
 
     /// The current thread's position in a **TTD trace**, or `None` when the target is not one.
@@ -12121,6 +12153,60 @@ mod tests {
         assert_eq!(
             integer_register_readback("rax", Ok(raw)),
             (Some(0x1234), None)
+        );
+    }
+
+    #[test]
+    fn test_a_failed_event_filter_readback_keeps_the_mutation_reportable() {
+        let failed = event_filter_readback(
+            Err(DbgEngError::InvalidEventFilter(
+                "the inventory read failed".into(),
+            )),
+            |_| true,
+            true,
+            "the filter disappeared".into(),
+        );
+        assert_eq!(failed.filter, None);
+        assert!(
+            failed
+                .readback_error
+                .is_some_and(|error| error.contains("inventory read failed"))
+        );
+
+        let filter = EventFilter {
+            index: 3,
+            kind: EventFilterKind::SpecificEvent,
+            name: "create process".into(),
+            exception_code: None,
+            execution: EventFilterExecution::Break,
+            continuation: EventFilterContinuation::Handled,
+            command: None,
+            second_command: None,
+            argument: None,
+        };
+        assert_eq!(
+            event_filter_readback(
+                Ok(vec![filter.clone()]),
+                |candidate| candidate.index == filter.index,
+                true,
+                "the filter disappeared".into(),
+            ),
+            EventFilterWrite {
+                filter: Some(filter.clone()),
+                readback_error: None,
+            }
+        );
+        let contradictory = event_filter_readback(
+            Ok(vec![filter.clone()]),
+            |candidate| candidate.index == filter.index,
+            false,
+            "the filter remained after removal".into(),
+        );
+        assert_eq!(contradictory.filter, Some(filter));
+        assert!(
+            contradictory
+                .readback_error
+                .is_some_and(|error| error.contains("remained after removal"))
         );
     }
 

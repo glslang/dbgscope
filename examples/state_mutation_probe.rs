@@ -39,9 +39,15 @@ fn filters(engine: &DebugEngine) -> Result<(), Box<dyn Error>> {
     };
     let changed =
         engine.set_specific_event_filter(event.index, changed_execution, event.continuation)?;
-    assert_eq!(changed.execution, changed_execution);
+    assert_eq!(changed.readback_error, None);
+    assert_eq!(
+        changed.filter.as_ref().map(|filter| filter.execution),
+        Some(changed_execution)
+    );
     let restored =
         engine.set_specific_event_filter(event.index, event.execution, event.continuation)?;
+    assert_eq!(restored.readback_error, None);
+    let restored = restored.filter.ok_or("the event filter was not restored")?;
     assert_eq!(restored.execution, event.execution);
     assert_eq!(restored.continuation, event.continuation);
     println!("specific event {} changed and restored", event.index);
@@ -50,12 +56,14 @@ fn filters(engine: &DebugEngine) -> Result<(), Box<dyn Error>> {
         .iter()
         .find(|filter| filter.exception_code == Some(PROBE_EXCEPTION))
         .cloned();
-    let changed = engine
-        .set_exception_filter(
-            PROBE_EXCEPTION,
-            EventFilterExecution::Break,
-            EventFilterContinuation::NotHandled,
-        )?
+    let changed = engine.set_exception_filter(
+        PROBE_EXCEPTION,
+        EventFilterExecution::Break,
+        EventFilterContinuation::NotHandled,
+    )?;
+    assert_eq!(changed.readback_error, None);
+    let changed = changed
+        .filter
         .ok_or("the probe exception was not installed")?;
     assert_eq!(changed.exception_code, Some(PROBE_EXCEPTION));
     assert_eq!(changed.execution, EventFilterExecution::Break);
@@ -67,21 +75,22 @@ fn filters(engine: &DebugEngine) -> Result<(), Box<dyn Error>> {
             continuation,
             ..
         }) => {
-            let restored = engine
-                .set_exception_filter(PROBE_EXCEPTION, execution, continuation)?
+            let restored = engine.set_exception_filter(PROBE_EXCEPTION, execution, continuation)?;
+            assert_eq!(restored.readback_error, None);
+            let restored = restored
+                .filter
                 .ok_or("the pre-existing probe exception was not restored")?;
             assert_eq!(restored.execution, execution);
             assert_eq!(restored.continuation, continuation);
         }
         None => {
-            assert_eq!(
-                engine.set_exception_filter(
-                    PROBE_EXCEPTION,
-                    EventFilterExecution::Remove,
-                    EventFilterContinuation::NotHandled,
-                )?,
-                None
-            );
+            let removed = engine.set_exception_filter(
+                PROBE_EXCEPTION,
+                EventFilterExecution::Remove,
+                EventFilterContinuation::NotHandled,
+            )?;
+            assert_eq!(removed.filter, None);
+            assert_eq!(removed.readback_error, None);
         }
     }
     println!("exception {PROBE_EXCEPTION:#010x} changed and restored");
