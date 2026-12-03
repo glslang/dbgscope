@@ -419,8 +419,6 @@ const DEBUG_MODULE_UNLOADED: u32 = 0x0000_0001;
 const DEBUG_ONLY_THIS_PROCESS: u32 = 0x0000_0002;
 /// `CreateProcess` flag: debug the launched process and every child it creates.
 const DEBUG_PROCESS: u32 = 0x0000_0001;
-/// `CreateProcess` flag: create the primary thread suspended.
-const CREATE_SUSPENDED: u32 = 0x0000_0004;
 /// `CreateProcess` flag: give the launched target a console of its own, **with no window**.
 ///
 /// The console is the point and is not negotiable: without one, a console target inherits the
@@ -5292,7 +5290,6 @@ pub struct LaunchOptions {
     pub working_directory: Option<String>,
     pub environment: Option<Vec<(String, String)>>,
     pub children: ChildProcessPolicy,
-    pub suspended: bool,
 }
 
 /// Extra streams a user-mode minidump can carry.
@@ -11175,8 +11172,8 @@ impl DebugEngine {
         self.launch_process_begin_with(command_line, &LaunchOptions::default())
     }
 
-    /// [`Self::launch_process_begin`] with explicit working-directory, environment, child and
-    /// suspended-start semantics.
+    /// [`Self::launch_process_begin`] with explicit working-directory, environment and child
+    /// semantics.
     ///
     /// Every input buffer is retained by the engine because process creation is deferred into the
     /// first event wait. In particular, passing a temporary environment block here and dropping
@@ -11214,14 +11211,11 @@ impl DebugEngine {
             .as_deref()
             .map(launch_environment)
             .transpose()?;
-        let mut create_flags = CREATE_NO_WINDOW
+        let create_flags = CREATE_NO_WINDOW
             | match options.children {
                 ChildProcessPolicy::Ignore => DEBUG_ONLY_THIS_PROCESS,
                 ChildProcessPolicy::Debug => DEBUG_PROCESS,
             };
-        if options.suspended {
-            create_flags |= CREATE_SUSPENDED;
-        }
         let create_options = Box::new(DEBUG_CREATE_PROCESS_OPTIONS {
             CreateFlags: create_flags,
             ..Default::default()
@@ -12599,26 +12593,6 @@ mod tests {
             std::fs::read_to_string(dir.join("w6-env.txt")).expect("fixture recorded environment");
         assert_eq!(environment.trim(), "DBGSCOPE_W6=measured");
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    #[cfg(not(miri))]
-    fn test_a_suspended_launch_reaches_a_debugger_stop_before_running() {
-        let _debuggee = one_debuggee();
-        let e = DebugEngine::new();
-        e.launch_process_with(
-            "cmd.exe /c exit",
-            &LaunchOptions {
-                suspended: true,
-                ..Default::default()
-            },
-        )
-        .expect("a suspended launch should still deliver its create/initial stop");
-        let run = e.execute_and_wait("g", 10_000).expect("resume launch");
-        assert!(
-            run.target_gone,
-            "resuming the suspended launch did not let its primary thread run"
-        );
     }
 
     #[test]
