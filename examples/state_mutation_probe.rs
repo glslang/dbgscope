@@ -113,10 +113,12 @@ fn register(engine: &DebugEngine) -> Result<(), Box<dyn Error>> {
     let requested = before ^ 0x5a5a;
     let changed = engine.write_integer_register(name, requested)?;
     assert_eq!(changed.previous, before);
-    assert_eq!(changed.observed, requested);
+    assert_eq!(changed.observed, Some(requested));
+    assert_eq!(changed.readback_error, None);
     let restored = engine.write_integer_register(name, before)?;
     assert_eq!(restored.previous, requested);
-    assert_eq!(restored.observed, before);
+    assert_eq!(restored.observed, Some(before));
+    assert_eq!(restored.readback_error, None);
     println!("register {name} changed and restored");
     Ok(())
 }

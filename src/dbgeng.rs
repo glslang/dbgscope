@@ -2308,6 +2308,31 @@ fn integer_debug_value(kind: u32, value: u64) -> Result<DEBUG_VALUE, &'static st
     })
 }
 
+/// Turns a post-write register read into evidence without turning an accepted mutation into an
+/// error. Once `SetValue` succeeds, a failed or non-integer `GetValue` cannot honestly say the
+/// write did not happen.
+fn integer_register_readback(
+    name: &str,
+    raw: Result<DEBUG_VALUE, DbgEngError>,
+) -> (Option<u64>, Option<String>) {
+    match raw {
+        Ok(raw) => match RegisterValue::decode(&raw) {
+            RegisterValue::Int(value) => (Some(value), None),
+            RegisterValue::Unavailable | RegisterValue::Float(_) | RegisterValue::Bytes(_) => (
+                None,
+                Some(
+                    DbgEngError::Register {
+                        name: name.to_string(),
+                        reason: "its readback is not an integer",
+                    }
+                    .to_string(),
+                ),
+            ),
+        },
+        Err(error) => (None, Some(error.to_string())),
+    }
+}
+
 /// What the engine says a register **is**, as distinct from what it currently holds.
 ///
 /// [`DebugEngine::register_values`] reports one field of this — [`Register::subregister`], the
@@ -2352,11 +2377,14 @@ pub struct Register {
 /// The readback is deliberately part of the primitive. `IDebugRegisters::SetValue` may convert
 /// its input to the target register's type; this API supplies that exact type and then reports
 /// what the engine actually retained rather than treating the requested value as evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisterWrite {
     pub previous: u64,
     pub requested: u64,
-    pub observed: u64,
+    /// The value read after `SetValue`, absent when that read failed or returned no integer.
+    pub observed: Option<u64>,
+    /// Why [`Self::observed`] is absent. The mutation was already accepted when this is present.
+    pub readback_error: Option<String>,
 }
 
 /// Which of DbgEng's three event-filter ranges an entry occupies.
@@ -8707,25 +8735,18 @@ impl DebugEngine {
         })?;
 
         let mut observed_raw = DEBUG_VALUE::default();
-        unsafe { registers.GetValue(index, &mut observed_raw) }.map_err(|source| {
-            DbgEngError::Context {
+        let observed_raw = unsafe { registers.GetValue(index, &mut observed_raw) }
+            .map(|()| observed_raw)
+            .map_err(|source| DbgEngError::Context {
                 operation: format!("reading register `{name}` after writing it"),
                 source,
-            }
-        })?;
-        let observed = match RegisterValue::decode(&observed_raw) {
-            RegisterValue::Int(value) => value,
-            RegisterValue::Unavailable | RegisterValue::Float(_) | RegisterValue::Bytes(_) => {
-                return Err(DbgEngError::Register {
-                    name: name.to_string(),
-                    reason: "its readback is not an integer",
-                });
-            }
-        };
+            });
+        let (observed, readback_error) = integer_register_readback(name, observed_raw);
         Ok(RegisterWrite {
             previous,
             requested,
             observed,
+            readback_error,
         })
     }
 
@@ -12082,6 +12103,25 @@ mod tests {
             integer_debug_value(DEBUG_VALUE_FLOAT64, 1),
             Err("it holds no integer")
         ));
+    }
+
+    #[test]
+    fn test_a_failed_register_readback_keeps_the_mutation_reportable() {
+        let (observed, error) = integer_register_readback(
+            "rax",
+            Err(DbgEngError::Register {
+                name: "rax".into(),
+                reason: "the readback failed",
+            }),
+        );
+        assert_eq!(observed, None);
+        assert!(error.is_some_and(|error| error.contains("readback failed")));
+
+        let raw = integer_debug_value(DEBUG_VALUE_INT64, 0x1234).expect("an integer value");
+        assert_eq!(
+            integer_register_readback("rax", Ok(raw)),
+            (Some(0x1234), None)
+        );
     }
 
     #[test]
