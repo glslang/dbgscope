@@ -12,40 +12,50 @@ use thiserror::Error;
 use windows::Win32::Foundation::{
     E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, E_UNEXPECTED, S_FALSE, S_OK,
 };
-use windows::core::{HRESULT, IUnknown, Interface, PCSTR, PCWSTR, PWSTR};
+use windows::core::{HRESULT, IUnknown, Interface, PCSTR, PCWSTR};
 
 // Import the necessary Windows Debug Engine interfaces
 use windows::Win32::System::Diagnostics::Debug::Extensions::{
     DEBUG_ANY_ID, DEBUG_ATTACH_KERNEL_CONNECTION, DEBUG_ATTACH_LOCAL_KERNEL, DEBUG_BREAK_EXECUTE,
     DEBUG_BREAK_IO, DEBUG_BREAK_READ, DEBUG_BREAK_WRITE, DEBUG_BREAKPOINT_CODE,
     DEBUG_BREAKPOINT_DATA, DEBUG_BREAKPOINT_DEFERRED, DEBUG_BREAKPOINT_ENABLED,
-    DEBUG_BREAKPOINT_ONE_SHOT, DEBUG_CLASS_KERNEL, DEBUG_ENGOPT_INITIAL_BREAK,
+    DEBUG_BREAKPOINT_ONE_SHOT, DEBUG_CLASS_KERNEL, DEBUG_CREATE_PROCESS_OPTIONS,
+    DEBUG_DUMP_DEFAULT, DEBUG_DUMP_FULL, DEBUG_DUMP_SMALL, DEBUG_ENGOPT_INITIAL_BREAK,
     DEBUG_EVENT_BREAKPOINT, DEBUG_EVENT_EXCEPTION, DEBUG_EXCEPTION_FILTER_PARAMETERS,
     DEBUG_EXECUTE_ECHO, DEBUG_EXPR_MASM, DEBUG_FILTER_BREAK, DEBUG_FILTER_GO_HANDLED,
     DEBUG_FILTER_GO_NOT_HANDLED, DEBUG_FILTER_IGNORE, DEBUG_FILTER_OUTPUT, DEBUG_FILTER_REMOVE,
-    DEBUG_FILTER_SECOND_CHANCE_BREAK, DEBUG_HANDLE_DATA_BASIC, DEBUG_HANDLE_DATA_TYPE_BASIC,
-    DEBUG_HANDLE_DATA_TYPE_OBJECT_NAME_WIDE, DEBUG_HANDLE_DATA_TYPE_TYPE_NAME_WIDE,
-    DEBUG_INTERRUPT_ACTIVE, DEBUG_KERNEL_SMALL_DUMP, DEBUG_LAST_EVENT_INFO_EXCEPTION,
-    DEBUG_MODNAME_SYMBOL_FILE, DEBUG_MODULE_PARAMETERS, DEBUG_MODULE_USER_MODE,
-    DEBUG_OUTCTL_THIS_CLIENT, DEBUG_OUTPUT_NORMAL, DEBUG_REGISTER_DESCRIPTION,
-    DEBUG_REGISTER_SUB_REGISTER, DEBUG_SCOPE_GROUP_ALL, DEBUG_SPECIFIC_FILTER_PARAMETERS,
-    DEBUG_STACK_FRAME, DEBUG_STATUS_BREAK, DEBUG_STATUS_GO, DEBUG_STATUS_GO_HANDLED,
-    DEBUG_STATUS_GO_NOT_HANDLED, DEBUG_STATUS_MASK, DEBUG_STATUS_NO_CHANGE,
-    DEBUG_STATUS_NO_DEBUGGEE, DEBUG_STATUS_REVERSE_GO, DEBUG_STATUS_REVERSE_STEP_BRANCH,
-    DEBUG_STATUS_REVERSE_STEP_INTO, DEBUG_STATUS_REVERSE_STEP_OVER, DEBUG_STATUS_STEP_BRANCH,
-    DEBUG_STATUS_STEP_INTO, DEBUG_STATUS_STEP_OVER, DEBUG_SYMBOL_IS_ARGUMENT,
-    DEBUG_SYMBOL_IS_LOCAL, DEBUG_SYMBOL_PARAMETERS, DEBUG_SYMINFO_IMAGEHLP_MODULEW64,
-    DEBUG_SYMTYPE_CODEVIEW, DEBUG_SYMTYPE_COFF, DEBUG_SYMTYPE_DEFERRED, DEBUG_SYMTYPE_DIA,
-    DEBUG_SYMTYPE_EXPORT, DEBUG_SYMTYPE_NONE, DEBUG_SYMTYPE_PDB, DEBUG_SYMTYPE_SYM,
+    DEBUG_FILTER_SECOND_CHANCE_BREAK, DEBUG_FORMAT_NO_OVERWRITE,
+    DEBUG_FORMAT_USER_SMALL_CODE_SEGMENTS, DEBUG_FORMAT_USER_SMALL_DATA_SEGMENTS,
+    DEBUG_FORMAT_USER_SMALL_FULL_MEMORY, DEBUG_FORMAT_USER_SMALL_FULL_MEMORY_INFO,
+    DEBUG_FORMAT_USER_SMALL_HANDLE_DATA, DEBUG_FORMAT_USER_SMALL_INDIRECT_MEMORY,
+    DEBUG_FORMAT_USER_SMALL_PRIVATE_READ_WRITE_MEMORY, DEBUG_FORMAT_USER_SMALL_PROCESS_THREAD_DATA,
+    DEBUG_FORMAT_USER_SMALL_THREAD_INFO, DEBUG_FORMAT_USER_SMALL_UNLOADED_MODULES,
+    DEBUG_HANDLE_DATA_BASIC, DEBUG_HANDLE_DATA_TYPE_BASIC, DEBUG_HANDLE_DATA_TYPE_OBJECT_NAME_WIDE,
+    DEBUG_HANDLE_DATA_TYPE_TYPE_NAME_WIDE, DEBUG_INTERRUPT_ACTIVE, DEBUG_KERNEL_SMALL_DUMP,
+    DEBUG_LAST_EVENT_INFO_EXCEPTION, DEBUG_MODNAME_SYMBOL_FILE, DEBUG_MODULE_PARAMETERS,
+    DEBUG_MODULE_USER_MODE, DEBUG_OUTCTL_THIS_CLIENT, DEBUG_OUTPUT_NORMAL,
+    DEBUG_PROC_DESC_NO_COMMAND_LINE, DEBUG_PROC_DESC_NO_MTS_PACKAGES, DEBUG_PROC_DESC_NO_PATHS,
+    DEBUG_PROC_DESC_NO_SERVICES, DEBUG_PROC_DESC_NO_SESSION_ID, DEBUG_PROC_DESC_NO_USER_NAME,
+    DEBUG_REGISTER_DESCRIPTION, DEBUG_REGISTER_SUB_REGISTER, DEBUG_SCOPE_GROUP_ALL,
+    DEBUG_SPECIFIC_FILTER_PARAMETERS, DEBUG_STACK_FRAME, DEBUG_STATUS_BREAK, DEBUG_STATUS_GO,
+    DEBUG_STATUS_GO_HANDLED, DEBUG_STATUS_GO_NOT_HANDLED, DEBUG_STATUS_MASK,
+    DEBUG_STATUS_NO_CHANGE, DEBUG_STATUS_NO_DEBUGGEE, DEBUG_STATUS_REVERSE_GO,
+    DEBUG_STATUS_REVERSE_STEP_BRANCH, DEBUG_STATUS_REVERSE_STEP_INTO,
+    DEBUG_STATUS_REVERSE_STEP_OVER, DEBUG_STATUS_STEP_BRANCH, DEBUG_STATUS_STEP_INTO,
+    DEBUG_STATUS_STEP_OVER, DEBUG_SYMBOL_IS_ARGUMENT, DEBUG_SYMBOL_IS_LOCAL,
+    DEBUG_SYMBOL_PARAMETERS, DEBUG_SYMINFO_IMAGEHLP_MODULEW64, DEBUG_SYMTYPE_CODEVIEW,
+    DEBUG_SYMTYPE_COFF, DEBUG_SYMTYPE_DEFERRED, DEBUG_SYMTYPE_DIA, DEBUG_SYMTYPE_EXPORT,
+    DEBUG_SYMTYPE_NONE, DEBUG_SYMTYPE_PDB, DEBUG_SYMTYPE_SYM,
     DEBUG_SYSOBJINFO_THREAD_BASIC_INFORMATION, DEBUG_TBINFO_AFFINITY, DEBUG_TBINFO_EXIT_STATUS,
     DEBUG_TBINFO_PRIORITY, DEBUG_TBINFO_PRIORITY_CLASS, DEBUG_TBINFO_START_OFFSET,
-    DEBUG_TBINFO_TIMES, DEBUG_THREAD_BASIC_INFORMATION, DEBUG_VALUE, DEBUG_VALUE_0,
-    DEBUG_VALUE_0_0, DEBUG_VALUE_FLOAT32, DEBUG_VALUE_FLOAT64, DEBUG_VALUE_FLOAT80,
-    DEBUG_VALUE_FLOAT82, DEBUG_VALUE_FLOAT128, DEBUG_VALUE_INT8, DEBUG_VALUE_INT16,
-    DEBUG_VALUE_INT32, DEBUG_VALUE_INT64, DEBUG_VALUE_VECTOR64, DEBUG_VALUE_VECTOR128,
-    DebugConnectWide, IDebugAdvanced2, IDebugBreakpoint2, IDebugClient6, IDebugControl4,
-    IDebugDataSpaces4, IDebugEventContextCallbacks, IDebugOutputCallbacks, IDebugRegisters,
-    IDebugSymbolGroup2, IDebugSymbols3, IDebugSystemObjects,
+    DEBUG_TBINFO_TIMES, DEBUG_THREAD_BASIC_INFORMATION, DEBUG_USER_WINDOWS_PROCESS,
+    DEBUG_USER_WINDOWS_PROCESS_SERVER, DEBUG_VALUE, DEBUG_VALUE_0, DEBUG_VALUE_0_0,
+    DEBUG_VALUE_FLOAT32, DEBUG_VALUE_FLOAT64, DEBUG_VALUE_FLOAT80, DEBUG_VALUE_FLOAT82,
+    DEBUG_VALUE_FLOAT128, DEBUG_VALUE_INT8, DEBUG_VALUE_INT16, DEBUG_VALUE_INT32,
+    DEBUG_VALUE_INT64, DEBUG_VALUE_VECTOR64, DEBUG_VALUE_VECTOR128, DebugConnectWide,
+    IDebugAdvanced2, IDebugBreakpoint2, IDebugClient6, IDebugControl4, IDebugDataSpaces4,
+    IDebugEventContextCallbacks, IDebugOutputCallbacks, IDebugRegisters, IDebugSymbolGroup2,
+    IDebugSymbols3, IDebugSystemObjects,
 };
 // The debugger data model, for what TTD publishes there and nowhere else: a replay's position.
 use windows::Win32::System::Diagnostics::Debug::Extensions::{
@@ -217,6 +227,15 @@ pub enum DbgEngError {
 
     #[error("Invalid command string (contains interior NUL)")]
     InvalidCommand,
+
+    #[error("invalid process launch: {0}")]
+    InvalidLaunch(String),
+
+    #[error("invalid dump request: {0}")]
+    InvalidDump(String),
+
+    #[error("running process inventory changed too quickly to capture consistently")]
+    UnstableProcessInventory,
 
     #[error(
         "No active debuggee — attach to a target, launch a process, or open a dump/trace first"
@@ -398,6 +417,10 @@ const DEBUG_MODULE_UNLOADED: u32 = 0x0000_0001;
 
 /// `CreateProcess` flag: debug only the launched process, not its children.
 const DEBUG_ONLY_THIS_PROCESS: u32 = 0x0000_0002;
+/// `CreateProcess` flag: debug the launched process and every child it creates.
+const DEBUG_PROCESS: u32 = 0x0000_0001;
+/// `CreateProcess` flag: create the primary thread suspended.
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 /// `CreateProcess` flag: give the launched target a console of its own, **with no window**.
 ///
 /// The console is the point and is not negotiable: without one, a console target inherits the
@@ -1376,6 +1399,51 @@ fn is_running_status(status: u32) -> bool {
 /// Encodes a `&str` as a NUL-terminated UTF-16 buffer for the `*Wide` DbgEng APIs.
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn launch_wide(label: &str, value: &str) -> Result<Vec<u16>, DbgEngError> {
+    if value.contains('\0') {
+        return Err(DbgEngError::InvalidLaunch(format!(
+            "{label} contains an interior NUL"
+        )));
+    }
+    Ok(to_wide(value))
+}
+
+/// Builds the double-NUL-terminated UTF-16 block `CreateProcess2Wide` consumes.
+fn launch_environment(entries: &[(String, String)]) -> Result<Vec<u16>, DbgEngError> {
+    let mut entries = entries.to_vec();
+    entries.sort_by_key(|(name, _)| name.to_uppercase());
+    let empty = entries.is_empty();
+    let mut seen = HashSet::new();
+    let mut block = Vec::new();
+    for (name, value) in entries {
+        if name.is_empty() || name.contains('=') || name.contains('\0') {
+            return Err(DbgEngError::InvalidLaunch(format!(
+                "environment name `{name}` is empty or contains `=`/NUL"
+            )));
+        }
+        if value.contains('\0') {
+            return Err(DbgEngError::InvalidLaunch(format!(
+                "environment value for `{name}` contains an interior NUL"
+            )));
+        }
+        let folded = name.to_uppercase();
+        if !seen.insert(folded) {
+            return Err(DbgEngError::InvalidLaunch(format!(
+                "environment name `{name}` is duplicated case-insensitively"
+            )));
+        }
+        block.extend(format!("{name}={value}").encode_utf16());
+        block.push(0);
+    }
+    // One terminator ends the final string and another ends the block. For an empty block there
+    // was no final string, so it still needs two NULs.
+    block.push(0);
+    if empty {
+        block.push(0);
+    }
+    Ok(block)
 }
 
 /// Whether `EvaluateWide` consumed an expression except for trailing whitespace.
@@ -5189,6 +5257,112 @@ impl Default for DebugEngine {
 // of the threading model: one `SetInterrupt`, from anywhere, and nothing else.
 // `the_engine_does_not_cross_threads_and_the_handle_does` is what stops an `unsafe impl` coming
 // back without one.
+
+/// One live process the local DbgEng process-server view can see.
+///
+/// The executable is optional because a process can exit, or become inaccessible, between the
+/// PID inventory and its description query. Keeping the PID preserves the inventory without
+/// turning one such race into a failure of every other row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningProcess {
+    pub pid: u32,
+    /// Executable basename, without its path. No command line, user name, service or package
+    /// description is requested, so this inventory does not expose unrelated process arguments.
+    pub executable: Option<String>,
+}
+
+/// Whether a launched process's children join the same debugging session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ChildProcessPolicy {
+    /// Debug only the process named by the launch.
+    #[default]
+    Ignore,
+    /// Debug the process named by the launch and each child it creates.
+    Debug,
+}
+
+/// Process-creation options beyond a command line.
+///
+/// `environment`, when present, is a complete environment rather than an overlay. DbgEng's
+/// `CreateProcess2Wide` takes a complete environment block; a caller that wants inheritance plus
+/// overrides must build that merged list explicitly. `None` inherits the process server's
+/// environment, while `Some(vec![])` deliberately creates an empty one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchOptions {
+    pub working_directory: Option<String>,
+    pub environment: Option<Vec<(String, String)>>,
+    pub children: ChildProcessPolicy,
+    pub suspended: bool,
+}
+
+/// Extra streams a user-mode minidump can carry.
+///
+/// Every field maps to one `DEBUG_FORMAT_USER_SMALL_*` flag. The default is the engine's minimal
+/// minidump; callers opt into the target data they intend to retain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UserMiniDumpOptions {
+    pub full_memory: bool,
+    pub handle_data: bool,
+    pub unloaded_modules: bool,
+    pub indirect_memory: bool,
+    pub data_segments: bool,
+    pub process_thread_data: bool,
+    pub private_read_write_memory: bool,
+    pub full_memory_info: bool,
+    pub thread_info: bool,
+    pub code_segments: bool,
+}
+
+impl UserMiniDumpOptions {
+    fn flags(self) -> u32 {
+        let mut flags = 0;
+        for (enabled, flag) in [
+            (self.full_memory, DEBUG_FORMAT_USER_SMALL_FULL_MEMORY),
+            (self.handle_data, DEBUG_FORMAT_USER_SMALL_HANDLE_DATA),
+            (
+                self.unloaded_modules,
+                DEBUG_FORMAT_USER_SMALL_UNLOADED_MODULES,
+            ),
+            (
+                self.indirect_memory,
+                DEBUG_FORMAT_USER_SMALL_INDIRECT_MEMORY,
+            ),
+            (self.data_segments, DEBUG_FORMAT_USER_SMALL_DATA_SEGMENTS),
+            (
+                self.process_thread_data,
+                DEBUG_FORMAT_USER_SMALL_PROCESS_THREAD_DATA,
+            ),
+            (
+                self.private_read_write_memory,
+                DEBUG_FORMAT_USER_SMALL_PRIVATE_READ_WRITE_MEMORY,
+            ),
+            (
+                self.full_memory_info,
+                DEBUG_FORMAT_USER_SMALL_FULL_MEMORY_INFO,
+            ),
+            (self.thread_info, DEBUG_FORMAT_USER_SMALL_THREAD_INFO),
+            (self.code_segments, DEBUG_FORMAT_USER_SMALL_CODE_SEGMENTS),
+        ] {
+            if enabled {
+                flags |= flag;
+            }
+        }
+        flags
+    }
+}
+
+/// The target-specific dump content to write.
+///
+/// User and kernel variants are distinct so a caller cannot accidentally ask a live kernel for a
+/// user minidump, or describe a full user dump as a complete machine-memory capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DumpContent {
+    UserMini(UserMiniDumpOptions),
+    UserFull,
+    KernelSmall,
+    KernelSummary,
+    KernelFull,
+}
 
 /// What DbgEng says it is debugging: `GetDebuggeeType`'s class and qualifier, as the pair the
 /// engine returns.
@@ -10816,13 +10990,177 @@ impl DebugEngine {
         self.execute_fixed_command("sxe ibp").map(|_| ())
     }
 
+    /// The local machine's running process IDs and executable basenames.
+    ///
+    /// This is valid before a target exists, which is when an attach-by-name caller needs it. A
+    /// process that leaves or becomes inaccessible between the two DbgEng queries keeps its PID
+    /// and has no executable rather than failing the complete inventory.
+    pub fn running_processes(&self) -> Result<Vec<RunningProcess>, DbgEngError> {
+        let named = |operation: &str, source: windows::core::Error| DbgEngError::Context {
+            operation: operation.into(),
+            source,
+        };
+        let mut count = 0u32;
+        unsafe {
+            self.client
+                .GetRunningProcessSystemIds(0, None, Some(&mut count))
+        }
+        .map_err(|source| named("counting running processes", source))?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut retries = 0;
+        let ids = loop {
+            let mut ids = vec![0u32; count as usize];
+            let mut actual = 0u32;
+            unsafe {
+                self.client
+                    .GetRunningProcessSystemIds(0, Some(&mut ids), Some(&mut actual))
+            }
+            .map_err(|source| named("listing running process ids", source))?;
+            if actual <= count {
+                ids.truncate(actual as usize);
+                break ids;
+            }
+            // Processes were created between the sizing and fill calls. Retry at the size the
+            // engine just reported rather than silently presenting a complete-looking prefix.
+            if retries == 3 {
+                return Err(DbgEngError::UnstableProcessInventory);
+            }
+            retries += 1;
+            count = actual;
+        };
+
+        let flags = DEBUG_PROC_DESC_NO_PATHS
+            | DEBUG_PROC_DESC_NO_SERVICES
+            | DEBUG_PROC_DESC_NO_MTS_PACKAGES
+            | DEBUG_PROC_DESC_NO_COMMAND_LINE
+            | DEBUG_PROC_DESC_NO_SESSION_ID
+            | DEBUG_PROC_DESC_NO_USER_NAME;
+        Ok(ids
+            .into_iter()
+            .map(|pid| RunningProcess {
+                pid,
+                executable: self.running_process_executable(pid, flags),
+            })
+            .collect())
+    }
+
+    fn running_process_executable(&self, pid: u32, flags: u32) -> Option<String> {
+        let mut needed = 0u32;
+        if unsafe {
+            self.client.GetRunningProcessDescriptionWide(
+                0,
+                pid,
+                flags,
+                None,
+                Some(&mut needed),
+                None,
+                None,
+            )
+        }
+        .is_err()
+            || needed <= 1
+        {
+            return None;
+        }
+        let mut executable = vec![0u16; needed as usize];
+        if unsafe {
+            self.client.GetRunningProcessDescriptionWide(
+                0,
+                pid,
+                flags,
+                Some(&mut executable),
+                None,
+                None,
+                None,
+            )
+        }
+        .is_err()
+        {
+            return None;
+        }
+        let executable = wide_to_string(&executable);
+        (!executable.is_empty()).then_some(executable)
+    }
+
+    /// Writes a dump of the current live target.
+    ///
+    /// `overwrite = false` is enforced by DbgEng itself, avoiding a check-then-create race. The
+    /// call is synchronous, but a failure does not prove that no file was created; callers that
+    /// need to report that distinction must inspect the requested host path afterward.
+    pub fn write_dump_file(
+        &self,
+        path: &str,
+        content: DumpContent,
+        overwrite: bool,
+    ) -> Result<(), DbgEngError> {
+        let target = self.debuggee_type()?;
+        let live_user = target.class == DEBUG_CLASS_USER_WINDOWS
+            && matches!(
+                target.qualifier,
+                DEBUG_USER_WINDOWS_PROCESS | DEBUG_USER_WINDOWS_PROCESS_SERVER
+            );
+        let live_kernel = target.is_live_kernel();
+        let (qualifier, mut format) = match content {
+            DumpContent::UserMini(options) if live_user => (DEBUG_DUMP_SMALL, options.flags()),
+            DumpContent::UserFull if live_user => (DEBUG_DUMP_DEFAULT, 0),
+            DumpContent::KernelSmall if live_kernel => (DEBUG_DUMP_SMALL, 0),
+            DumpContent::KernelSummary if live_kernel => (DEBUG_DUMP_DEFAULT, 0),
+            DumpContent::KernelFull if live_kernel => (DEBUG_DUMP_FULL, 0),
+            DumpContent::UserMini(_) | DumpContent::UserFull => {
+                return Err(DbgEngError::InvalidDump(
+                    "user dump content requires a live user-mode process".into(),
+                ));
+            }
+            DumpContent::KernelSmall | DumpContent::KernelSummary | DumpContent::KernelFull => {
+                return Err(DbgEngError::InvalidDump(
+                    "kernel dump content requires a live kernel target".into(),
+                ));
+            }
+        };
+        if !overwrite {
+            format |= DEBUG_FORMAT_NO_OVERWRITE;
+        }
+        if path.is_empty() || path.contains('\0') {
+            return Err(DbgEngError::InvalidDump(
+                "output path is empty or contains an interior NUL".into(),
+            ));
+        }
+        let path = to_wide(path);
+        unsafe {
+            self.client.WriteDumpFileWide(
+                PCWSTR::from_raw(path.as_ptr()),
+                0,
+                qualifier,
+                format,
+                PCWSTR::null(),
+            )
+        }
+        .map_err(|source| DbgEngError::Context {
+            operation: "writing a dump file".into(),
+            source,
+        })
+    }
+
     /// Launches a new user-mode process under the debugger and waits for it to stop at
     /// its initial breakpoint, leaving a current process/thread ready to inspect.
     ///
     /// Fuses the launch with the initial-break wait, so a failure cannot say which half
     /// failed. Use [`Self::launch_process_begin`] when that matters.
     pub fn launch_process(&self, command_line: &str) -> Result<(), DbgEngError> {
-        self.launch_process_begin(command_line)?.wait()
+        self.launch_process_with(command_line, &LaunchOptions::default())
+    }
+
+    /// [`Self::launch_process`] with explicit process-creation options.
+    pub fn launch_process_with(
+        &self,
+        command_line: &str,
+        options: &LaunchOptions,
+    ) -> Result<(), DbgEngError> {
+        self.launch_process_begin_with(command_line, options)?
+            .wait()
     }
 
     /// [`Self::launch_process`] up to — and not including — the initial-break wait.
@@ -10834,6 +11172,20 @@ impl DebugEngine {
         &self,
         command_line: &str,
     ) -> Result<PendingTarget<'_>, DbgEngError> {
+        self.launch_process_begin_with(command_line, &LaunchOptions::default())
+    }
+
+    /// [`Self::launch_process_begin`] with explicit working-directory, environment, child and
+    /// suspended-start semantics.
+    ///
+    /// Every input buffer is retained by the engine because process creation is deferred into the
+    /// first event wait. In particular, passing a temporary environment block here and dropping
+    /// it on return would hand DbgEng a dangling pointer at the moment it actually spawns.
+    pub fn launch_process_begin_with(
+        &self,
+        command_line: &str,
+        options: &LaunchOptions,
+    ) -> Result<PendingTarget<'_>, DbgEngError> {
         // Before the spawn, so a pid the operating system is about to hand this process cannot
         // still be sitting in the record from an attach that ended. See `prune_processes_that_left`.
         self.prune_processes_that_left();
@@ -10843,22 +11195,65 @@ impl DebugEngine {
         // waiting for may already be in the list and would be eliminated as one of its own
         // predecessors.
         let before = self.session_processes().ok();
-        let mut wide = to_wide(command_line);
+        let wide = launch_wide("command line", command_line)?;
+        let working_directory = options
+            .working_directory
+            .as_deref()
+            .map(|directory| {
+                if directory.is_empty() {
+                    Err(DbgEngError::InvalidLaunch(
+                        "working directory is empty; omit it to inherit".into(),
+                    ))
+                } else {
+                    launch_wide("working directory", directory)
+                }
+            })
+            .transpose()?;
+        let environment = options
+            .environment
+            .as_deref()
+            .map(launch_environment)
+            .transpose()?;
+        let mut create_flags = CREATE_NO_WINDOW
+            | match options.children {
+                ChildProcessPolicy::Ignore => DEBUG_ONLY_THIS_PROCESS,
+                ChildProcessPolicy::Debug => DEBUG_PROCESS,
+            };
+        if options.suspended {
+            create_flags |= CREATE_SUSPENDED;
+        }
+        let create_options = Box::new(DEBUG_CREATE_PROCESS_OPTIONS {
+            CreateFlags: create_flags,
+            ..Default::default()
+        });
+        let directory = working_directory
+            .as_ref()
+            .map_or(PCWSTR::null(), |value| PCWSTR::from_raw(value.as_ptr()));
+        let environment_ptr = environment
+            .as_ref()
+            .map_or(PCWSTR::null(), |value| PCWSTR::from_raw(value.as_ptr()));
         unsafe {
-            self.client.CreateProcessWide(
+            self.client.CreateProcess2Wide(
                 0,
-                PWSTR::from_raw(wide.as_mut_ptr()),
-                DEBUG_ONLY_THIS_PROCESS | CREATE_NO_WINDOW,
+                PCWSTR::from_raw(wide.as_ptr()),
+                (&*create_options as *const DEBUG_CREATE_PROCESS_OPTIONS).cast(),
+                std::mem::size_of::<DEBUG_CREATE_PROCESS_OPTIONS>() as u32,
+                directory,
+                environment_ptr,
             )
         }
         .map_err(DbgEngError::OperationFailed)?;
 
         // `CreateProcessWide` is deferred: the engine doesn't actually spawn the process
         // until the next `WaitForEvent`, and it reads the command-line buffer (`wide`) at
-        // that point — so `wide` moves into the guard, which owns it until the wait
-        // returns. With the initial-breakpoint filter enabled above, that wait stops at
-        // the loader breakpoint.
-        self.retain_deferred_input(TargetInput::Wide(wide));
+        // that point — so all four inputs move into the engine's retained-input store. With the
+        // initial-breakpoint filter enabled above, that wait stops at the loader breakpoint.
+        self.retain_deferred_input(TargetInput::Launch {
+            command_line: wide,
+            working_directory,
+            environment,
+            options: create_options,
+        });
         Ok(PendingTarget::live(self, Arrival::Launched(before)))
     }
 
@@ -11687,7 +12082,12 @@ enum Presence {
 // opener and hand DbgEng a dangling pointer during the wait — the exact bug this guards.
 #[allow(dead_code)]
 enum TargetInput {
-    Wide(Vec<u16>),
+    Launch {
+        command_line: Vec<u16>,
+        working_directory: Option<Vec<u16>>,
+        environment: Option<Vec<u16>>,
+        options: Box<DEBUG_CREATE_PROCESS_OPTIONS>,
+    },
     Ansi(CString),
 }
 
@@ -12097,6 +12497,144 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn test_an_empty_launch_environment_is_still_double_nul_terminated() {
+        assert_eq!(launch_environment(&[]).expect("empty is valid"), vec![0, 0]);
+    }
+
+    #[test]
+    fn test_a_launch_environment_is_sorted_and_terminated() {
+        let block = launch_environment(&[
+            ("zeta".into(), "last".into()),
+            ("Alpha".into(), "first=with-equals".into()),
+        ])
+        .expect("valid environment");
+        let expected: Vec<u16> = "Alpha=first=with-equals\0zeta=last\0\0"
+            .encode_utf16()
+            .collect();
+        assert_eq!(block, expected);
+    }
+
+    #[test]
+    fn test_a_launch_environment_refuses_ambiguous_names_and_nuls() {
+        for entries in [
+            vec![("Path".into(), "one".into()), ("PATH".into(), "two".into())],
+            vec![("A=B".into(), "value".into())],
+            vec![("NAME".into(), "bad\0value".into())],
+        ] {
+            assert!(
+                launch_environment(&entries).is_err(),
+                "accepted {entries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_user_minidump_options_map_to_independent_flags() {
+        let options = UserMiniDumpOptions {
+            full_memory: true,
+            handle_data: true,
+            full_memory_info: true,
+            thread_info: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            options.flags(),
+            DEBUG_FORMAT_USER_SMALL_FULL_MEMORY
+                | DEBUG_FORMAT_USER_SMALL_HANDLE_DATA
+                | DEBUG_FORMAT_USER_SMALL_FULL_MEMORY_INFO
+                | DEBUG_FORMAT_USER_SMALL_THREAD_INFO
+        );
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn test_the_running_process_inventory_contains_this_process() {
+        let _debuggee = one_debuggee();
+        let e = DebugEngine::new();
+        let process = e
+            .running_processes()
+            .expect("local process inventory")
+            .into_iter()
+            .find(|process| process.pid == std::process::id())
+            .expect("this process is running");
+        assert!(
+            process.executable.is_some_and(|name| !name.is_empty()),
+            "this process's executable name should be readable"
+        );
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn test_launch_options_set_working_directory_and_environment() {
+        let _debuggee = one_debuggee();
+        let dir =
+            std::env::temp_dir().join(format!("dbgscope-launch-options-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create launch fixture directory");
+        let cmd = std::path::PathBuf::from(std::env::var_os("WINDIR").expect("WINDIR"))
+            .join("System32")
+            .join("cmd.exe");
+        let command_line = format!(
+            "\"{}\" /d /c \"cd > w6-cwd.txt & set DBGSCOPE_W6 > w6-env.txt\"",
+            cmd.display()
+        );
+        let options = LaunchOptions {
+            working_directory: Some(dir.display().to_string()),
+            environment: Some(vec![("DBGSCOPE_W6".into(), "measured".into())]),
+            ..Default::default()
+        };
+        let e = DebugEngine::new();
+        e.launch_process_with(&command_line, &options)
+            .expect("launch with options");
+        let finished = e.execute_and_wait("g", 10_000).expect("run fixture");
+        assert!(finished.target_gone, "fixture did not run to completion");
+        let cwd = std::fs::read_to_string(dir.join("w6-cwd.txt")).expect("fixture recorded cwd");
+        assert_eq!(
+            cwd.trim().to_ascii_lowercase(),
+            dir.display().to_string().to_ascii_lowercase()
+        );
+        let environment =
+            std::fs::read_to_string(dir.join("w6-env.txt")).expect("fixture recorded environment");
+        assert_eq!(environment.trim(), "DBGSCOPE_W6=measured");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn test_dump_writing_refuses_overwrite_and_creates_a_user_minidump() {
+        let _debuggee = one_debuggee();
+        let path =
+            std::env::temp_dir().join(format!("dbgscope-write-dump-{}.dmp", std::process::id()));
+        std::fs::write(&path, b"sentinel").expect("create existing output");
+        let e = DebugEngine::new();
+        e.launch_process("cmd.exe /c ping -n 30 127.0.0.1")
+            .expect("launch fixture");
+        assert!(
+            e.write_dump_file(
+                &path.display().to_string(),
+                DumpContent::UserMini(UserMiniDumpOptions::default()),
+                false,
+            )
+            .is_err(),
+            "no-overwrite capture replaced an existing file"
+        );
+        assert_eq!(std::fs::read(&path).expect("read sentinel"), b"sentinel");
+        std::fs::remove_file(&path).expect("remove sentinel");
+        e.write_dump_file(
+            &path.display().to_string(),
+            DumpContent::UserMini(UserMiniDumpOptions::default()),
+            false,
+        )
+        .expect("write minidump");
+        assert!(
+            std::fs::metadata(&path).expect("dump metadata").len() > 0,
+            "dump is empty"
+        );
+        e.end_session().expect("end launched target");
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn test_memory_write_completion_is_never_inferred_from_success() {
