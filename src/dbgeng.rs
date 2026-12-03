@@ -12603,6 +12603,26 @@ mod tests {
 
     #[test]
     #[cfg(not(miri))]
+    fn test_a_suspended_launch_reaches_a_debugger_stop_before_running() {
+        let _debuggee = one_debuggee();
+        let e = DebugEngine::new();
+        e.launch_process_with(
+            "cmd.exe /c exit",
+            &LaunchOptions {
+                suspended: true,
+                ..Default::default()
+            },
+        )
+        .expect("a suspended launch should still deliver its create/initial stop");
+        let run = e.execute_and_wait("g", 10_000).expect("resume launch");
+        assert!(
+            run.target_gone,
+            "resuming the suspended launch did not let its primary thread run"
+        );
+    }
+
+    #[test]
+    #[cfg(not(miri))]
     fn test_dump_writing_refuses_overwrite_and_creates_a_user_minidump() {
         let _debuggee = one_debuggee();
         let path =
