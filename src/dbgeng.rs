@@ -12317,11 +12317,18 @@ impl OutputCallbacks {
         )
     }
 
-    fn capture(&self, bytes: &[u8]) {
+    fn capture(&self, text: &str) {
+        if self.truncated.load(Ordering::Relaxed) {
+            return;
+        }
+        let bytes = text.as_bytes();
         let mut buffer = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
-        let keep = self.max_bytes.map_or(bytes.len(), |limit| {
+        let mut keep = self.max_bytes.map_or(bytes.len(), |limit| {
             limit.saturating_sub(buffer.len()).min(bytes.len())
         });
+        while !text.is_char_boundary(keep) {
+            keep -= 1;
+        }
         buffer.extend_from_slice(&bytes[..keep]);
         if keep < bytes.len() {
             self.truncated.store(true, Ordering::Relaxed);
@@ -12349,7 +12356,7 @@ impl windows::Win32::System::Diagnostics::Debug::Extensions::IDebugOutputCallbac
         if let Ok(str_slice) = c_str.to_str() {
             // Append: DbgEng calls Output() once per chunk, so clearing here would
             // discard everything but the final chunk.
-            self.capture(str_slice.as_bytes());
+            self.capture(str_slice);
         }
         Ok(())
     }
@@ -13009,9 +13016,9 @@ mod tests {
     #[test]
     fn test_limited_output_capture_drops_bytes_past_its_ceiling() {
         let (callbacks, buffer, truncated) = OutputCallbacks::with_limit(Some(5));
-        callbacks.capture(b"abc");
-        callbacks.capture(b"defgh");
-        callbacks.capture(b"ignored");
+        callbacks.capture("abc");
+        callbacks.capture("defgh");
+        callbacks.capture("ignored");
 
         assert_eq!(captured_output(&buffer), b"abcde");
         assert!(truncated.load(Ordering::Relaxed));
@@ -13025,10 +13032,22 @@ mod tests {
     #[test]
     fn test_limited_output_capture_reports_an_exact_fit_as_complete() {
         let (callbacks, buffer, truncated) = OutputCallbacks::with_limit(Some(5));
-        callbacks.capture(b"abcde");
+        callbacks.capture("abcde");
 
         assert_eq!(captured_output(&buffer), b"abcde");
         assert!(!truncated.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_limited_output_capture_keeps_utf8_and_the_returned_byte_ceiling() {
+        let (callbacks, buffer, truncated) = OutputCallbacks::with_limit(Some(2));
+        callbacks.capture("aé");
+        callbacks.capture("b");
+
+        let output = String::from_utf8(captured_output(&buffer)).expect("capture stays UTF-8");
+        assert_eq!(output, "a");
+        assert!(output.len() <= 2);
+        assert!(truncated.load(Ordering::Relaxed));
     }
 
     /// Runs a drain over a scripted sequence of resumes, as [`DebugEngine::spend_pending_break_ins`]
