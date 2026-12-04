@@ -1760,6 +1760,18 @@ pub struct CommandRun {
     pub replay: Option<ReplayLanding>,
 }
 
+/// A bounded command whose captured text had an explicit byte ceiling.
+///
+/// [`CommandRun::cut_short`] still describes whether the debugger command itself finished.
+/// `output_truncated` is independent: it says the command may have completed, but text beyond the
+/// caller's capture limit was discarded. Keeping the two facts apart prevents a memory bound from
+/// being mistaken for a debugger interrupt.
+#[derive(Debug, Clone)]
+pub struct LimitedCommandRun {
+    pub run: CommandRun,
+    pub output_truncated: bool,
+}
+
 impl CommandRun {
     /// The output, for a caller that has already dealt with [`Self::cut_short`] — or one running a
     /// command it knows cannot be interrupted.
@@ -7602,6 +7614,33 @@ impl DebugEngine {
         command: &str,
         timeout_ms: u32,
     ) -> Result<CommandRun, DbgEngError> {
+        Ok(self
+            .execute_command_bounded_inner(command, timeout_ms, None)?
+            .run)
+    }
+
+    /// [`Self::execute_command_bounded`] with a hard ceiling on captured output bytes.
+    ///
+    /// DbgEng may emit an unbounded number of callback chunks before `Execute` returns. Bytes past
+    /// `max_output_bytes` are discarded as they arrive, so the capture buffer cannot grow with the
+    /// command's full output. [`LimitedCommandRun::output_truncated`] makes that loss explicit; it
+    /// is not folded into [`CommandRun::cut_short`] because the debugger command itself may still
+    /// have run to completion.
+    pub fn execute_command_bounded_with_output_limit(
+        &self,
+        command: &str,
+        timeout_ms: u32,
+        max_output_bytes: usize,
+    ) -> Result<LimitedCommandRun, DbgEngError> {
+        self.execute_command_bounded_inner(command, timeout_ms, Some(max_output_bytes))
+    }
+
+    fn execute_command_bounded_inner(
+        &self,
+        command: &str,
+        timeout_ms: u32,
+        max_output_bytes: Option<usize>,
+    ) -> Result<LimitedCommandRun, DbgEngError> {
         self.refuse_without_a_debuggee()?;
         let cmd_c = CString::new(command).map_err(|_| DbgEngError::InvalidCommand)?;
         let cmd = PCSTR::from_raw(cmd_c.as_ptr() as *const u8);
@@ -7611,7 +7650,8 @@ impl DebugEngine {
         // could make this command swallow a genuine error as though it had been aborted.
         let operation = self.begin_operation();
 
-        let (output_callbacks, output_buffer) = OutputCallbacks::new();
+        let (output_callbacks, output_buffer, output_truncated) =
+            OutputCallbacks::with_limit(max_output_bytes);
         let output_interface: IDebugOutputCallbacks = output_callbacks.into();
         unsafe {
             self.client
@@ -7676,22 +7716,25 @@ impl DebugEngine {
             result.map_err(|source| printed(DbgEngError::CommandFailed(source), &output_buffer))?;
         }
 
-        Ok(CommandRun {
-            output: String::from_utf8_lossy(&output_buffer).to_string(),
-            // Which origin, not merely that one happened: the advice differs. A deadline says
-            // "scope it and retry", a request says "you asked" — and only the caller that renders
-            // for a human needs either.
-            cut_short,
-            // Nothing here pumps, but a command can still take the target away by itself:
-            // `.detach`, `q` and `qd` return with the engine already holding nothing, and no
-            // later pump will ever mention it. The guard at the top is what makes this mean
-            // "this command did it" rather than "there was never anything here".
-            target_gone: self.lost_its_target(),
-            // Nothing here pumps, so nothing here runs a replay: a resume this command set going
-            // is [`Self::settle`]'s to drive, and it puts a cut-short replay back there. A command
-            // that travels inside `Execute` itself (`!tt`) is not a run, and an interrupted one
-            // has not been measured.
-            replay: None,
+        Ok(LimitedCommandRun {
+            run: CommandRun {
+                output: String::from_utf8_lossy(&output_buffer).to_string(),
+                // Which origin, not merely that one happened: the advice differs. A deadline says
+                // "scope it and retry", a request says "you asked" — and only the caller that renders
+                // for a human needs either.
+                cut_short,
+                // Nothing here pumps, but a command can still take the target away by itself:
+                // `.detach`, `q` and `qd` return with the engine already holding nothing, and no
+                // later pump will ever mention it. The guard at the top is what makes this mean
+                // "this command did it" rather than "there was never anything here".
+                target_gone: self.lost_its_target(),
+                // Nothing here pumps, so nothing here runs a replay: a resume this command set going
+                // is [`Self::settle`]'s to drive, and it puts a cut-short replay back there. A command
+                // that travels inside `Execute` itself (`!tt`) is not a run, and an interrupted one
+                // has not been measured.
+                replay: None,
+            },
+            output_truncated: output_truncated.load(Ordering::Relaxed),
         })
     }
 
@@ -12249,17 +12292,40 @@ impl Drop for DebuggerContextGuard<'_> {
 #[derive(Debug)]
 pub struct OutputCallbacks {
     buffer: Arc<Mutex<Vec<u8>>>,
+    max_bytes: Option<usize>,
+    truncated: Arc<AtomicBool>,
 }
 
 impl OutputCallbacks {
     fn new() -> (Self, Arc<Mutex<Vec<u8>>>) {
-        let buffer = Arc::new(Mutex::new(Vec::with_capacity(4096)));
+        let (callbacks, buffer, _) = Self::with_limit(None);
+        (callbacks, buffer)
+    }
+
+    fn with_limit(max_bytes: Option<usize>) -> (Self, Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>) {
+        let capacity = max_bytes.map_or(4096, |limit| limit.min(4096));
+        let buffer = Arc::new(Mutex::new(Vec::with_capacity(capacity)));
+        let truncated = Arc::new(AtomicBool::new(false));
         (
             Self {
                 buffer: buffer.clone(),
+                max_bytes,
+                truncated: truncated.clone(),
             },
             buffer,
+            truncated,
         )
+    }
+
+    fn capture(&self, bytes: &[u8]) {
+        let mut buffer = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        let keep = self.max_bytes.map_or(bytes.len(), |limit| {
+            limit.saturating_sub(buffer.len()).min(bytes.len())
+        });
+        buffer.extend_from_slice(&bytes[..keep]);
+        if keep < bytes.len() {
+            self.truncated.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -12283,10 +12349,7 @@ impl windows::Win32::System::Diagnostics::Debug::Extensions::IDebugOutputCallbac
         if let Ok(str_slice) = c_str.to_str() {
             // Append: DbgEng calls Output() once per chunk, so clearing here would
             // discard everything but the final chunk.
-            self.buffer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend_from_slice(str_slice.as_bytes());
+            self.capture(str_slice.as_bytes());
         }
         Ok(())
     }
@@ -12941,6 +13004,31 @@ mod tests {
             target_gone,
             replay: None,
         }
+    }
+
+    #[test]
+    fn test_limited_output_capture_drops_bytes_past_its_ceiling() {
+        let (callbacks, buffer, truncated) = OutputCallbacks::with_limit(Some(5));
+        callbacks.capture(b"abc");
+        callbacks.capture(b"defgh");
+        callbacks.capture(b"ignored");
+
+        assert_eq!(captured_output(&buffer), b"abcde");
+        assert!(truncated.load(Ordering::Relaxed));
+        assert_eq!(
+            buffer.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            5,
+            "later callback chunks must not grow the bounded buffer"
+        );
+    }
+
+    #[test]
+    fn test_limited_output_capture_reports_an_exact_fit_as_complete() {
+        let (callbacks, buffer, truncated) = OutputCallbacks::with_limit(Some(5));
+        callbacks.capture(b"abcde");
+
+        assert_eq!(captured_output(&buffer), b"abcde");
+        assert!(!truncated.load(Ordering::Relaxed));
     }
 
     /// Runs a drain over a scripted sequence of resumes, as [`DebugEngine::spend_pending_break_ins`]
