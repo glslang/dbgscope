@@ -40,6 +40,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The README now gives the pool walker's support floor as build 26100 (Windows 11 24H2 and
+  Server 2025) instead of Windows 10 19H1. The `RangeFlags`, LFH block bitmap and big-page hash
+  readings were each measured on 26100's `nt` and replaced the earlier ones, so nothing older was
+  still backed. It also says an older kernel is not refused, so its walk may be silently wrong.
 - `windows` and `windows-core` move together from 0.62.2 to 0.101.0. The newer COM implementation
   macro requires callback objects to be `Send + Sync`; output capture is now synchronized, and
   DbgEng interface borrows remain raw addresses protected by an in-flight callback lease. Restore

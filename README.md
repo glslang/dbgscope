@@ -238,8 +238,13 @@ Run that from an x64 MSVC Rust host. If an explicit `--target x86_64-pc-windows-
 supplied instead, the DLL lands in `target\x86_64-pc-windows-msvc\debug\` and the `.load` path
 must use that target-qualified directory.
 
-The walker assumes Windows 10 19H1 or later allocator algorithms and needs full private type
-information for `nt`. Configure a symbol server, break in, and force-load kernel symbols first:
+The walker supports Windows build 26100 (Windows 11 24H2 and Server 2025) and later, and needs
+full private type information for `nt`. Field offsets come from that PDB, so a moved field is
+followed. What is not followed is a changed *encoding*, and three of them were read out of
+26100's own `nt` code and are the only readings the walker has: the page-range descriptor's
+`RangeFlags`, the LFH block bitmap at one bit per block, and the big-page table's hash. A kernel
+older than 26100 is not supported and is not refused either, so its walk may be silently wrong.
+Configure a symbol server, break in, and force-load kernel symbols first:
 
 ```text
 .symfix
