@@ -12,9 +12,24 @@ All notable changes to this project are documented here. The format follows
   `replay: None`.
 - `BreakpointCallback` now requires `Send + Sync`. Callback state shared with its owner should use
   `Arc<Mutex<_>>` or atomics instead of `Rc<RefCell<_>>` / `Rc<Cell<_>>`.
+- `DbgEngError` gains `NotAReplay`, `InvalidTtdQuery` and `TtdSeekMissed` for the typed TTD
+  queries; an exhaustive match adds their arms.
 
 ### Added
 
+- **Typed TTD queries.** `ttd_calls`, `ttd_memory` and `ttd_events` read a replay's
+  `Calls`, `Memory` and `Events` through the data model, with patterns, address ranges and access
+  masks passed as method arguments rather than spliced into an expression. Each returns a
+  `TtdListing` that keeps the first `limit` records, counts the rest without reading them, and
+  stops at a bound with the count it had. Alongside them: `ttd_threads`, `ttd_lifetime`,
+  `ttd_seek` (confirmed arrival), `ttd_excursion` (put back where it was, reporting the
+  `ReplayLanding`), `ttd_accesses_at` / `ttd_accesses_in` (`MemoryForPositionRange`, which with the
+  execute kind lists the instructions that ran), and the bounded searches back
+  `ttd_previous_access` and `ttd_previous_register_write`. Measured on TTD 1.11.610.0, both of the
+  model's searches back ignore the instruction one step before the position they are asked from;
+  `ttd_previous_access` reads that step itself, and `ttd_previous_register_write` documents it for
+  its callers. The model's own error sentence is carried in the error rather than a bare
+  `HRESULT`. `examples/ttd_query_probe.rs` is the record.
 - `DebugEngine::write_memory` reports partial virtual writes; `write_integer_register` preserves
   the register's native integer width, rejects engine-declared subregisters, and returns readback;
   and the typed event-filter APIs list, change, add, and remove DbgEng event and exception filters.

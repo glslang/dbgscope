@@ -7,6 +7,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod kernel_attach;
+mod ttd;
+
+pub use ttd::{
+    TtdAccessAt, TtdAccessKind, TtdAccessMask, TtdCall, TtdEvent, TtdEventKind, TtdListing,
+    TtdMemoryAccess, TtdModule, TtdRegisterWrite, TtdThread, TtdThreadSpan,
+};
 
 use thiserror::Error;
 use windows::Win32::Foundation::{
@@ -322,6 +328,25 @@ pub enum DbgEngError {
 
     #[error("requested debugger buffer is too large: {0} bytes")]
     BufferTooLarge(usize),
+
+    /// A TTD query was asked of a target that is not a Time Travel Debugging replay. Its own
+    /// variant rather than a COM failure, because no call failed: the data model would have
+    /// answered "no such object", which names nothing.
+    #[error("the target is not a Time Travel Debugging replay")]
+    NotAReplay,
+
+    /// A TTD query's own arguments could not form a question: an empty range, an empty access
+    /// mask, no function pattern. Refused before the model is asked.
+    #[error("invalid TTD query: {0}")]
+    InvalidTtdQuery(String),
+
+    /// A seek the model accepted did not arrive where it was aimed: `arrived` is the position read
+    /// back, when it could be read.
+    #[error("the replay was asked to move to {asked} and is at {}", arrived.map_or_else(|| "an unreadable position".to_string(), |at| at.to_string()))]
+    TtdSeekMissed {
+        asked: TtdPosition,
+        arrived: Option<TtdPosition>,
+    },
 
     /// The **host** ran out of room for the answer, rather than the target running out of bytes.
     ///
@@ -1163,6 +1188,13 @@ impl BreakScope {
         self.asked.remove(&operation)
     }
 
+    /// Whether a request is filed against `operation`, leaving it filed: for a loop of this
+    /// crate's own that wants to stop between steps, and must still leave the request for
+    /// [`Operation::cut_short_by`] to take and report.
+    fn is_asked(&self, operation: OperationId) -> bool {
+        self.asked.contains(&operation)
+    }
+
     /// Closes `operation`, and answers whether it left a request unread.
     ///
     /// By id rather than by popping, so an out-of-order close cannot leave a stale id behind for a
@@ -1209,6 +1241,18 @@ impl Operation<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take(self.id)
+    }
+
+    /// Whether a host has asked this operation to break, **without taking the request** — see
+    /// [`BreakScope::is_asked`]. A loop that stops on it still ends in [`Self::cut_short_by`],
+    /// which takes it and says what stopped the operation.
+    fn break_requested(&self) -> bool {
+        self.engine
+            .state
+            .breaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_asked(self.id)
     }
 
     /// What cut this operation short, for a bound of `after_ms`, when it is **not** a pump.
