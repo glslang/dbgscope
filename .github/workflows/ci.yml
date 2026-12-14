@@ -92,6 +92,13 @@ jobs:
           echo "=== Build completed ==="
           echo "=== Build output log ==="
           cat build_output.log
+      # `--all-targets`, because a plain `cargo clippy` checks the library alone: six of the eleven
+      # errors this step was added after clearing were in tests and an example. On `stable`, so a
+      # new toolchain's lints arrive here on whichever PR runs first after its release.
+      - name: Cargo clippy
+        run: |
+          rustup component add clippy
+          cargo clippy --all-targets -- -D warnings
       - name: Check target/debug output
         run: |
           Write-Host "=== Checking for stderr and output files in target/debug/build ==="

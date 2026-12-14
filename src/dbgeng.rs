@@ -10354,11 +10354,13 @@ impl DebugEngine {
     ) -> Result<Vec<Instruction>, DbgEngError> {
         let bytes = self.read_memory(address, length)?;
         Ok(bytes
-            .chunks_exact(crate::arm64::INSTRUCTION_BYTES)
+            .as_chunks::<{ crate::arm64::INSTRUCTION_BYTES }>()
+            .0
+            .iter()
             .enumerate()
             .map(|(index, chunk)| {
                 let at = address + (index * crate::arm64::INSTRUCTION_BYTES) as u64;
-                let word = u32::from_le_bytes(chunk.try_into().expect("chunks_exact gives four"));
+                let word = u32::from_le_bytes(*chunk);
                 let decoded = crate::arm64::decode(word, at);
                 Instruction {
                     address: at,
@@ -10703,8 +10705,10 @@ impl DebugEngine {
         }
         let raw = self.read_memory(buffer, length).ok()?;
         let wide: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         let path = String::from_utf16_lossy(&wide);
         // The leaf, as `!analyze` prints it: the path is
@@ -13843,27 +13847,37 @@ mod tests {
             const CAN: bool = true;
         }
 
-        assert!(
-            !<Ask<DebugEngine>>::CAN,
-            "DebugEngine is Send again, so an engine can be moved to a thread that is not the one \
-             it is affine to"
-        );
-        assert!(
-            !<AskShared<DebugEngine>>::CAN,
-            "DebugEngine is Sync again, so two threads can make concurrent &self calls into an \
-             engine that cannot take them"
-        );
+        // `const` blocks, because the answer is a property of the types: a regression fails the
+        // build rather than waiting for this test to run.
+        const {
+            assert!(
+                !<Ask<DebugEngine>>::CAN,
+                "DebugEngine is Send again, so an engine can be moved to a thread that is not the \
+                 one it is affine to"
+            )
+        };
+        const {
+            assert!(
+                !<AskShared<DebugEngine>>::CAN,
+                "DebugEngine is Sync again, so two threads can make concurrent &self calls into an \
+                 engine that cannot take them"
+            )
+        };
 
         // And the one affordance that is meant to cross, or the watchdogs and every host that
         // stops a runaway command have no way to reach the engine at all.
-        assert!(
-            <Ask<InterruptHandle>>::CAN,
-            "InterruptHandle is no longer Send"
-        );
-        assert!(
-            <AskShared<InterruptHandle>>::CAN,
-            "InterruptHandle is no longer Sync"
-        );
+        const {
+            assert!(
+                <Ask<InterruptHandle>>::CAN,
+                "InterruptHandle is no longer Send"
+            )
+        };
+        const {
+            assert!(
+                <AskShared<InterruptHandle>>::CAN,
+                "InterruptHandle is no longer Sync"
+            )
+        };
     }
 
     /// **A request names an operation, and only that operation can be charged with it.**
@@ -19496,8 +19510,7 @@ mod tests {
             let back = e
                 .session_processes()
                 .expect("could not list the session")
-                .iter()
-                .any(|entry| *entry == (id, pid));
+                .contains(&(id, pid));
             assert!(
                 back,
                 "the reattach did not get the pair ({id}, {pid}) back, so this run never met the \

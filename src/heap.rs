@@ -717,14 +717,10 @@ fn peb_heaps(
     }
     Ok(memory
         .read(array, count.saturating_mul(8))?
-        .chunks_exact(8)
-        .map(|entry| {
-            u64::from_le_bytes(
-                entry
-                    .try_into()
-                    .expect("ProcessHeaps is read as a whole number of pointer-sized entries"),
-            )
-        })
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|entry| u64::from_le_bytes(*entry))
         .collect())
 }
 

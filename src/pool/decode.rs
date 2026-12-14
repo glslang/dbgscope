@@ -801,7 +801,7 @@ pub fn parse_raw_tag(text: &str) -> Option<u32> {
         .or_else(|| text.strip_prefix("0X"))
         .filter(|digits| digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_hexdigit()))?;
     let mut raw = [0u8; 4];
-    for (byte, pair) in raw.iter_mut().zip(digits.as_bytes().chunks_exact(2)) {
+    for (byte, pair) in raw.iter_mut().zip(digits.as_bytes().as_chunks::<2>().0) {
         // Each pair is two verified hex digits, so this cannot fail.
         *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
