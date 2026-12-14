@@ -978,8 +978,14 @@ impl DebugEngine {
     /// way, since a step count cannot be taken back across a sequence.
     ///
     /// Searches the whole process, not only the current thread. Bounded the way
-    /// [`Self::evaluate_masm_bounded`] is: whether the model's search hears the interrupt is
-    /// unmeasured, so `cut_short` is the evidence, not a promise.
+    /// [`Self::evaluate_masm_bounded`] is, **both halves under one watchdog**: the correction is
+    /// no cheaper than the search — at a sequence's first step it reads the whole sequence before
+    /// — so leaving it outside the bound would let it overrun `timeout_ms` and answer as if it had
+    /// not. Measured once, from `39:0` in the probe's trace with a 1 ms bound: the range query
+    /// heard the interrupt and the search answered `cut_short` with no value, where the same call
+    /// with the correction outside the bound had answered the store and `cut_short: None`. So
+    /// `cut_short` is the evidence, not a promise, and a hit that arrived after the deadline is
+    /// returned with it set.
     pub fn ttd_previous_access(
         &self,
         access: TtdAccessMask,
@@ -989,24 +995,21 @@ impl DebugEngine {
     ) -> Result<Bounded<Option<TtdAccessAt>>, DbgEngError> {
         self.require_replay()?;
         let here = self.ttd_position()?.ok_or(DbgEngError::NotAReplay)?;
-        if let Some(from) = unseen_from(here) {
-            let end = address.saturating_add(size.max(1));
-            let skipped = self.ttd_accesses_in(address..end, from, here, access)?;
-            if let Some(last) = skipped.last() {
-                return Ok(Bounded {
-                    value: Some(Some(TtdAccessAt {
+        let letters = access.letters();
+        self.bounded_symbol_call(timeout_ms, || {
+            if let Some(from) = unseen_from(here) {
+                let end = address.saturating_add(size.max(1));
+                let skipped = self.ttd_accesses_in(address..end, from, here, access)?;
+                if let Some(last) = skipped.last() {
+                    return Ok(Some(TtdAccessAt {
                         position: last.start,
                         kind: last.kind.clone(),
                         address: last.address,
                         size: last.size,
                         unique_thread_id: last.unique_thread_id,
-                    })),
-                    cut_short: None,
-                });
+                    }));
+                }
             }
-        }
-        let letters = access.letters();
-        self.bounded_symbol_call(timeout_ms, || {
             let search = || -> windows::core::Result<Option<TtdAccessAt>> {
                 let manager = model_manager(self)?;
                 let arguments = [
