@@ -560,11 +560,11 @@ impl<'a> Armed<'a> {
             id: set.breakpoint.id,
             address,
         };
-        if let Some(callback) = callback {
-            if let Err(e) = engine.set_breakpoint_callback(callback) {
-                println!("  could not register the callbacks: {e}");
-                return None;
-            }
+        if let Some(callback) = callback
+            && let Err(e) = engine.set_breakpoint_callback(callback)
+        {
+            println!("  could not register the callbacks: {e}");
+            return None;
         }
         Some(armed)
     }

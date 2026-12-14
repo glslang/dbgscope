@@ -174,7 +174,7 @@ pub(crate) fn flow(word: u32, address: u64) -> Flow {
     if word & 0xff00_0000 == 0xd400_0000 {
         let (opc, op2, ll) = ((word >> 21) & 0x7, (word >> 2) & 0x7, word & 0x3);
         return match (opc, op2, ll) {
-            (0b000, 0b000, 0b01 | 0b10 | 0b11) => Flow::Fallthrough,
+            (0b000, 0b000, 0b01..=0b11) => Flow::Fallthrough,
             _ => Flow::Trap,
         };
     }
