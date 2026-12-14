@@ -201,6 +201,24 @@ fn walk_one_hop(engine: &DebugEngine, call: TtdPosition, buffer: u64) {
             .ttd_previous_access(TtdAccessMask::WRITES, buffer, 1, BOUND_MS)
             .map(|b| b.value.flatten().map(|at| at.position))
     );
+    // From the next sequence's first step the correction reads the whole of the write's sequence,
+    // which is the slow case: with a 1 ms bound it has to report the deadline it overran, whether
+    // or not it found the store.
+    let next = TtdPosition {
+        sequence: write.position.sequence + 1,
+        steps: 0,
+    };
+    match engine.ttd_seek(next) {
+        Ok(()) => {
+            let timed = Instant::now();
+            println!(
+                "  from {next} with a 1 ms bound: {:x?} in {:?}",
+                engine.ttd_previous_access(TtdAccessMask::WRITES, buffer, 1, 1),
+                timed.elapsed()
+            );
+        }
+        Err(error) => println!("  could not seek to {next}: {error}"),
+    }
     engine.ttd_seek(write.position).expect("seek to the writer");
     println!(
         "  writer at {:?}: {:?}",
