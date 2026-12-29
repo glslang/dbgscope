@@ -2,7 +2,8 @@
 //!
 //! `cargo run --example user_heap_smoke` launches a child under DbgEng. The child creates a
 //! Segment Heap — through `RtlCreateHeap`, because `HeapCreate` will not pass the flag on; see
-//! the comment on that import — makes allocations spanning the four backends, walks it with
+//! the comment on that import — makes allocations spanning the four backends, among them LFH
+//! blocks that lie across a page boundary, walks it with
 //! `HeapWalk`, and breaks in; the controller lists roots and checks the walker against both —
 //! each witness pointer is covered by an allocation of the backend it was sized for, and the
 //! allocated chunks on the created heap are exactly the blocks `HeapWalk` calls busy. It then
@@ -102,6 +103,21 @@ fn create_segment_heap() -> HANDLE {
 /// `PROCESS_HEAP_ENTRY_BUSY`: the entry is an allocated block, not a region or a free one.
 const HEAP_ENTRY_BUSY: u16 = 0x4;
 
+/// The page size of both architectures this runs on, which decides what crosses one.
+const PAGE_SIZE: u64 = 0x1000;
+
+/// Request sizes whose LFH blocks do not divide a page, so that some of them lie across a page
+/// boundary; every block of the last does, being longer than a page.
+///
+/// 26100's `ntdll` hands such a block out like any other. It is `nt` that withholds them, and a
+/// walk applying the kernel's rule to a process drops live allocations without a word — which this
+/// example could not show while its only LFH bucket was 0x20 bytes, a size that never crosses.
+const PAGE_CROSSING_SIZES: [usize; 4] = [0x70, 0x1a0, 0x2e0, 0x1800];
+
+/// How many of each, which is enough to fill subsegments several pages long. A subsegment of one
+/// page has no boundary inside it.
+const PAGE_CROSSING_ALLOCATIONS: usize = 200;
+
 fn emit(message: String) {
     // A debugger captures OutputDebugString without needing to inherit the target's console.
     let message = CString::new(message).unwrap();
@@ -138,6 +154,13 @@ fn target() {
             (backend, pointer)
         }),
     );
+    for size in PAGE_CROSSING_SIZES {
+        for _ in 0..PAGE_CROSSING_ALLOCATIONS {
+            let pointer = unsafe { HeapAlloc(heap, HEAP_FLAGS(0), size) } as u64;
+            assert_ne!(pointer, 0, "allocate {size:#x}");
+            keep_alive.push(pointer);
+        }
+    }
     emit(format!(
         "WIN_KEXP_HEAP={:#x} ALLOCS={}\n",
         heap.0 as usize,
@@ -264,9 +287,29 @@ fn agree_with_heap_walk(
         .collect();
     assert!(
         undecoded.is_empty() && unbusy.is_empty(),
-        "{phase}: the walker and HeapWalk disagree about {heap:#x} — busy blocks not decoded as \
-         allocated: {undecoded:x?}; allocated chunks HeapWalk does not call busy: {unbusy:#?}"
+        "{phase}: the walker and HeapWalk disagree about {heap:#x} — {} of {} busy blocks not \
+         decoded as allocated: {undecoded:x?}; {} allocated chunks HeapWalk does not call busy: \
+         {unbusy:#?}",
+        undecoded.len(),
+        busy.len(),
+        unbusy.len()
     );
+}
+
+/// How many allocated LFH blocks on `heap` lie across a page boundary.
+///
+/// Counted so that a run without any fails: agreement with `HeapWalk` says nothing about those
+/// blocks when the heap holds none.
+fn page_crossing_blocks(heap: u64, allocations: &[HeapAllocation]) -> usize {
+    allocations
+        .iter()
+        .filter(|allocation| {
+            allocation.heap == heap
+                && allocation.backend == HeapBackend::Lfh
+                && allocation.state == HeapState::Allocated
+                && allocation.header_address / PAGE_SIZE != (allocation.end() - 1) / PAGE_SIZE
+        })
+        .count()
 }
 
 fn load_ntdll_symbols(engine: &DebugEngine) -> Result<(), Box<dyn std::error::Error>> {
@@ -308,8 +351,14 @@ fn controller() -> Result<(), Box<dyn std::error::Error>> {
     let allocations = heap::allocations(&engine, HeapWalk::cached())?;
     verify(heap, &witnesses, &allocations.found, "live target");
     agree_with_heap_walk(heap, &busy, &allocations.found, "live target");
+    let crossing = page_crossing_blocks(heap, &allocations.found);
+    assert!(
+        crossing > 0,
+        "no LFH block on {heap:#x} crosses a page, so this run did not check the ones that do"
+    );
     eprintln!(
-        "{} roots, {} chunks, {} busy blocks agreed, coverage {:?}, layout {} ({})",
+        "{} roots, {} chunks, {} busy blocks agreed ({crossing} LFH ones across a page), \
+         coverage {:?}, layout {} ({})",
         listed.found.len(),
         allocations.found.len(),
         busy.len(),

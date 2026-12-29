@@ -344,6 +344,24 @@ const OPTIONAL_FIELDS: &[(&str, &str, &[&str])] = &[
     ("_HEAP_LARGE_ALLOC_DATA", "UnusedBytes", &["UnusedBytes"]),
 ];
 
+/// Fields `nt`'s schema is refused without and `ntdll`'s is not.
+///
+/// `WitheldBlockCount` is how many of an LFH subsegment's slots the allocator withholds — see
+/// `decode::LfhSubsegment`; the spelling is Microsoft's. `nt` does withhold slots, so read as
+/// zero there the walk would stop short of a subsegment's last blocks and report every withheld
+/// slot before them as a live allocation, with nothing in the answer to say so. The `nt` of 18362,
+/// 19041, 22621 and 26100 all carry the field, so what this refuses is a PDB that renamed it. An
+/// `ntdll` without it withholds nothing: 14393, 16299 and 17763 have neither the field nor
+/// `_RTL_HP_LFH_CONFIG.WitholdPageCrossingBlocks`, and the four builds above have both.
+///
+/// It is **one byte** on every build that has it, which has to be said here because a PDB lookup
+/// answers with an offset and not a width. The byte after it is `CommitUnitShift` on 26100.
+const KERNEL_REQUIRED_FIELDS: &[(&str, &str, &[&str])] = &[(
+    "_HEAP_LFH_SUBSEGMENT",
+    "WitheldBlockCount",
+    &["WitheldBlockCount"],
+)];
+
 /// Where a heap keeps its entry on `ntdll`'s process heap list, which is where heap roots come
 /// from on a build that keeps one (`crate::heap`). Resolved for the **user** schema only: the
 /// kernel's `_SEGMENT_HEAP` carries the field too, and reading it there would move every kernel
@@ -584,6 +602,17 @@ impl AllocatorSchema {
             }
         }
         apply_optional_fields(symbols, key.image.base, &mut types, OPTIONAL_FIELDS)?;
+        apply_optional_fields(symbols, key.image.base, &mut types, KERNEL_REQUIRED_FIELDS)?;
+        for (type_name, field, _) in KERNEL_REQUIRED_FIELDS {
+            if !types
+                .get(type_name)
+                .is_some_and(|layout| layout.fields.contains_key(field))
+            {
+                return Err(LayoutError::Missing {
+                    item: format!("{type_name}.{field}"),
+                });
+            }
+        }
         Ok(Self {
             key,
             globals,
@@ -634,6 +663,7 @@ impl AllocatorSchema {
         }
         apply_optional_fields(symbols, key.image.base, &mut types, OPTIONAL_FIELDS)?;
         apply_optional_fields(symbols, key.image.base, &mut types, USER_OPTIONAL_FIELDS)?;
+        apply_optional_fields(symbols, key.image.base, &mut types, KERNEL_REQUIRED_FIELDS)?;
         if !types
             .get("_SEGMENT_HEAP")
             .is_some_and(|layout| layout.fields.contains_key("Signature"))
@@ -926,6 +956,16 @@ mod tests {
                 return Ok(Self::field_value(name));
             }
 
+            if let Some(&(_, canonical, _)) = KERNEL_REQUIRED_FIELDS
+                .iter()
+                .find(|(type_name, _, aliases)| *type_name == spec.name && aliases.contains(&name))
+            {
+                if self.withholds(spec.name, canonical) {
+                    return Self::error();
+                }
+                return Ok(Self::field_value(name));
+            }
+
             if self.optional_fields
                 && let Some(&(_, canonical, aliases)) = OPTIONAL_FIELDS
                     .iter()
@@ -1074,6 +1114,50 @@ mod tests {
             "a second build at one base must not be served the first build's layout"
         );
         assert_eq!(resolved, other_build);
+    }
+
+    /// `nt` withholds LFH slots and marks them busy, so a kernel PDB that does not say how many
+    /// is refused: decoded without the count, those slots are allocations that do not exist. An
+    /// `ntdll` that does not say withholds none, and refusing it would take away every build
+    /// before 18362 for a field it has no use for.
+    #[test]
+    fn test_only_the_kernel_is_refused_for_not_saying_how_many_lfh_slots_it_withholds() {
+        let symbols = FakeSymbols {
+            optional_fields: true,
+            missing_field: Some(("_HEAP_LFH_SUBSEGMENT", "WitheldBlockCount")),
+            ..FakeSymbols::default()
+        };
+
+        let refused = PoolLayout::resolve(&symbols, key()).unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                LayoutError::Missing { item }
+                    if item == "_HEAP_LFH_SUBSEGMENT.WitheldBlockCount"
+            ),
+            "the refusal has to name the field: {refused:?}"
+        );
+        let user = PoolLayout::resolve_user(&symbols, key()).unwrap();
+        assert!(
+            user.field("_HEAP_LFH_SUBSEGMENT", "WitheldBlockCount")
+                .is_err()
+        );
+
+        // Both carry it when the PDB does, so a missing one is the PDB's doing.
+        let symbols = FakeSymbols {
+            missing_field: None,
+            ..symbols
+        };
+        for layout in [
+            PoolLayout::resolve(&symbols, key()).unwrap(),
+            PoolLayout::resolve_user(&symbols, key()).unwrap(),
+        ] {
+            assert!(
+                layout
+                    .field("_HEAP_LFH_SUBSEGMENT", "WitheldBlockCount")
+                    .is_ok()
+            );
+        }
     }
 
     #[test]
@@ -1665,11 +1749,16 @@ mod tests {
     /// not the target's — and the two below were taken from the code with the field added. The
     /// pin is therefore against any *later* change moving an older build's schema, and the move
     /// itself is recorded in the changelog, where a caller comparing runs across it will look.
+    ///
+    /// **Re-recorded 2026-12-29**, when `_HEAP_LFH_SUBSEGMENT.WitheldBlockCount` joined
+    /// (glslang/dbgscope#214), and for the same reason: both builds carry it. With that one field
+    /// taken back out of the resolved layouts the digests were the two recorded in October, so
+    /// nothing else moved them.
     #[test]
     fn test_an_older_builds_schema_is_unchanged_by_the_self_relative_shape() {
         for (build, recorded) in [
-            (&INLINE_BUILD, "fnv1a64:ef5b5fcd191a6c34"),
-            (&ADDRESS_SLOT_BUILD, "fnv1a64:f94b1d5fd7db5427"),
+            (&INLINE_BUILD, "fnv1a64:78fcfd6c2b1b330a"),
+            (&ADDRESS_SLOT_BUILD, "fnv1a64:ced824c7cd227769"),
         ] {
             let layout = PoolLayout::resolve(&build_symbols(build), key()).unwrap();
 

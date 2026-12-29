@@ -57,8 +57,9 @@ see [Unknown, not absent](docs/unknown-not-absent.md).
   `snapshot_report` — every answer paired with the coverage of the walk it came from.
 - **User-mode Segment Heap walking** (`heap`): version-aware queries over the same page-segment,
   LFH, VS and backend decoding, because the two allocators are the same machinery either side of
-  the ring boundary — nearly: `ntdll` and `nt` pack an LFH block bitmap differently. x64 and
-  ARM64 processes, including x64 emulated on ARM64; a WoW64 process is refused.
+  the ring boundary — nearly: `ntdll` and `nt` pack an LFH block bitmap differently, and `nt`
+  keeps LFH blocks off page boundaries where `ntdll` does not. x64 and ARM64 processes, including
+  x64 emulated on ARM64; a WoW64 process is refused.
 - **A WinDbg extension**, `!dbgscope.poolmap`, over the same walker and the same caches, so the
   interactive and programmatic entry points cannot drift apart.
 

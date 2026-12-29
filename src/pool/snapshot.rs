@@ -108,6 +108,21 @@ pub(crate) struct PoolRegion {
     /// `BlockBitmap` to this with `LfhBitmap::normalise`, so nothing that walks a region has
     /// to know which allocator laid it out.
     pub bitmap: Vec<u8>,
+    /// Whether an LFH slot lying across a page boundary is one the allocator withheld, so that it
+    /// is neither an allocation nor a free block; see `decode::LfhSubsegment`.
+    ///
+    /// Asked of the subsegment and not assumed of the allocator, because the two differ. `nt`
+    /// withholds those slots and marks them busy, so reporting one invents an allocation. 26100's
+    /// `ntdll` hands them out, so skipping one loses a real block: nothing in its
+    /// `RtlpHpLfhSubsegmentInitialize` withholds any (x64 26100.1, ARM64 26100.10248), and
+    /// `RtlpHpLfhSubsegmentWalk`, which `HeapWalk` reaches, visits every slot. Nor is that fixed
+    /// per module: `ntdll` 18362 to 22621 does have the code, behind the config bit
+    /// `WitholdPageCrossingBlocks`.
+    ///
+    /// Skipping them for both is what this walk did, and on ARM64 26100.10248 it cost a process
+    /// 226 of the 835 live blocks on a heap `HeapWalk` was asked about: every one longer than a
+    /// page, and every shorter one that crossed a boundary.
+    pub lfh_skips_page_crossing: bool,
     pub heap_key: u64,
     pub pool_header: PoolHeaderLayout,
     pub vs_header_size: usize,
@@ -1332,12 +1347,17 @@ fn discover_segment_context(
             let mut region_address = address;
             let mut region_size = size;
             let mut bitmap = Vec::new();
+            let mut lfh_skips_page_crossing = false;
             let mut block_size = size.min(u32::MAX as usize) as u32;
             if backend == PoolBackend::Lfh {
                 let subsegment = layout.type_layout("_HEAP_LFH_SUBSEGMENT")?;
                 let offsets = layout.field("_HEAP_LFH_SUBSEGMENT", "BlockOffsets")?
                     + layout.field("_HEAP_LFH_SUBSEGMENT_ENCODED_OFFSETS", "EncodedData")?;
                 let count_offset = layout.field("_HEAP_LFH_SUBSEGMENT", "BlockCount")?;
+                // Absent only from an `ntdll` that withholds nothing; `nt` is refused without it.
+                let withheld_offset = layout
+                    .field("_HEAP_LFH_SUBSEGMENT", "WitheldBlockCount")
+                    .ok();
                 let bitmap_offset = layout.field("_HEAP_LFH_SUBSEGMENT", "BlockBitmap")?;
                 let header = match guarded_read(memory, address, subsegment.size as usize) {
                     Ok(bytes) => bytes,
@@ -1353,11 +1373,15 @@ fn discover_segment_context(
                 let blocks = read_u16(&header, count_offset)
                     .map(usize::from)
                     .unwrap_or(0);
+                let withheld = withheld_offset
+                    .and_then(|offset| header.get(offset))
+                    .map_or(0, |&count| usize::from(count));
                 let lfh = match decode_lfh_subsegment(
                     encoded,
                     address,
                     lfh_key as u32,
                     blocks,
+                    withheld,
                     region_size,
                 ) {
                     Ok(lfh) => lfh,
@@ -1373,7 +1397,7 @@ fn discover_segment_context(
                 let raw = match guarded_read(
                     memory,
                     address + bitmap_offset as u64,
-                    lfh_bitmap.bytes_for(lfh.blocks),
+                    lfh_bitmap.bytes_for(lfh.slots),
                 ) {
                     Ok(bytes) => bytes,
                     Err(error) => {
@@ -1384,20 +1408,21 @@ fn discover_segment_context(
                         continue;
                     }
                 };
-                bitmap = match lfh_bitmap.normalise(&raw, lfh.blocks) {
+                bitmap = match lfh_bitmap.normalise(&raw, lfh.slots) {
                     Some(busy) => busy,
                     None => {
                         discovery.diagnostics.push(format!(
-                            "LFH bitmap at {address:#x} is {} bytes, short of its {} blocks",
+                            "LFH bitmap at {address:#x} is {} bytes, short of its {} slots",
                             raw.len(),
-                            lfh.blocks
+                            lfh.slots
                         ));
                         descriptor_index += unit_size;
                         continue;
                     }
                 };
+                lfh_skips_page_crossing = lfh.withholds;
                 region_address += lfh.first as u64;
-                region_size = lfh.blocks * block_size as usize;
+                region_size = lfh.slots * block_size as usize;
             } else if backend == PoolBackend::Vs {
                 let vs = layout.type_layout("_HEAP_VS_SUBSEGMENT")?;
                 let header = match guarded_read(memory, address, vs.size as usize) {
@@ -1547,6 +1572,7 @@ fn discover_segment_context(
                 backend,
                 unit_size: block_size,
                 bitmap,
+                lfh_skips_page_crossing,
                 heap_key,
                 pool_header,
                 vs_header_size: layout.type_layout("_HEAP_VS_CHUNK_HEADER")?.size as usize,
@@ -1671,6 +1697,7 @@ fn discover_large_allocations(
             backend: PoolBackend::Large,
             unit_size: size.min(u32::MAX as usize) as u32,
             bitmap: Vec::new(),
+            lfh_skips_page_crossing: false,
             heap_key,
             pool_header,
             vs_header_size: 0,
@@ -2939,16 +2966,19 @@ impl<'a, M: PoolMemory> SnapshotWalker<'a, M> {
             }
             let offset = slot_offset - slice_offset;
             let address = region.address + slot_offset as u64;
-            // A block never straddles a page: the allocator skips the slot that would and
-            // resumes at the next one, leaving the tail of the page as slack. Verified
+            // In the kernel's pool a block never straddles a page: `nt` withholds the slot that
+            // would and resumes at the next one, leaving the tail of the page as slack. Verified
             // against `!pool` on Server 26100 — with a 0x1a0 unit, blocks fill a page to
             // +0xef0 and the next block sits at +0x1090, which is exactly the following
-            // slot, so linear indexing stays correct across the gap.
+            // slot, so linear indexing stays correct across the gap. A subsegment that withholds
+            // nothing has a block there instead; see `PoolRegion::lfh_skips_page_crossing`.
             //
             // Ordinary layout, then, not damage. Reporting it cost ~11.6k diagnostics on
             // an idle machine — drowning out the ones that meant something — and wrongly
             // cleared `complete` on essentially every snapshot taken.
-            if address / PAGE_SIZE != (address + unit as u64 - 1) / PAGE_SIZE {
+            if region.lfh_skips_page_crossing
+                && address / PAGE_SIZE != (address + unit as u64 - 1) / PAGE_SIZE
+            {
                 slot += 1;
                 continue;
             }
@@ -3461,6 +3491,8 @@ mod tests {
             unit_size,
             // Eight slots' worth, all marked allocated.
             bitmap: vec![0xff],
+            // The kernel's, which is what `pool_header` below makes this.
+            lfh_skips_page_crossing: true,
             heap_key: 0,
             pool_header: PoolHeaderLayout {
                 size: 0x10,
@@ -4221,6 +4253,7 @@ mod tests {
             backend: PoolBackend::Segment,
             unit_size: PAGE_SIZE as u32,
             bitmap: Vec::new(),
+            lfh_skips_page_crossing: false,
             heap_key: 0,
             pool_header: X64_POOL_HEADER,
             vs_header_size: 0,
@@ -4253,6 +4286,7 @@ mod tests {
             backend: PoolBackend::Vs,
             unit_size: 0,
             bitmap: Vec::new(),
+            lfh_skips_page_crossing: false,
             heap_key: VS_HEAP_KEY,
             pool_header: X64_POOL_HEADER,
             vs_header_size: 0x10,
@@ -6665,6 +6699,174 @@ mod tests {
         // records rather than the page less a header that was never there.
         assert_eq!(span.usable_address, allocated);
         assert_eq!(span.size, 0xfc0);
+    }
+
+    /// Where [`one_lfh_subsegment`] puts its subsegment, and the slots it divides it into.
+    const LFH: u64 = SEGMENT + 0x1000;
+    const LFH_SLOTS: u64 = 76;
+
+    fn lfh_slot(slot: u64) -> u64 {
+        LFH + 0x50 + slot * 0xa0
+    }
+
+    /// One page segment holding one LFH subsegment, with `_HEAP_LFH_SUBSEGMENT` at its 26100
+    /// offsets and divided the way `nt!RtlpHpLfhSubsegmentInitialize` divides one: a 0x40-byte
+    /// header, a two-word block bitmap, then as many 0xa0-byte slots as fit the three pages. That
+    /// is 76, and slots 25 and 50 lie across the page boundaries inside the range.
+    ///
+    /// `withheld` is what the header says it withheld, and comes out of `BlockCount` as it does
+    /// in `Initialize`. `busy` is the slots marked in the bitmap, and each gets a pool header
+    /// naming it: `S000` for slot 0.
+    fn one_lfh_subsegment(withheld: u8, busy: &[u64]) -> (SyntheticMemory, PoolLayout) {
+        let mut layout = synthetic_layout();
+        layout.types.insert(
+            "_HEAP_LFH_SUBSEGMENT",
+            type_layout(
+                0x48,
+                &[
+                    ("BlockCount", 0x22),
+                    ("WitheldBlockCount", 0x25),
+                    ("BlockOffsets", 0x28),
+                    ("BlockBitmap", 0x40),
+                ],
+            ),
+        );
+        let mut bytes = plain_page_range_writes(LFH_HEAP_KEY);
+        let descriptor = SEGMENT + 0x100 + 0x20;
+        put(&mut bytes, descriptor + 0x18, &[RANGE_LFH]);
+        put(&mut bytes, descriptor + 0x1f, &[3]);
+
+        fill(&mut bytes, LFH, 0x3000);
+        put_u16(
+            &mut bytes,
+            LFH + 0x22,
+            LFH_SLOTS as u16 - u16::from(withheld),
+        );
+        put(&mut bytes, LFH + 0x25, &[withheld]);
+        // `CommitUnitShift` follows the count, and is not part of it.
+        put(&mut bytes, LFH + 0x26, &[1]);
+        let offsets = 0xa0u32 | (0x50 << 16);
+        put_u32(
+            &mut bytes,
+            LFH + 0x28,
+            offsets ^ LFH_KEY as u32 ^ (LFH >> 12) as u32,
+        );
+        // The bits past the last slot are set, as `RtlpHpLfhBlockBitmapInitialize` leaves them.
+        let mut bitmap = u128::MAX << LFH_SLOTS;
+        for &slot in busy {
+            bitmap |= 1 << slot;
+            pool_header(
+                &mut bytes,
+                lfh_slot(slot),
+                format!("S{slot:03}").as_bytes().try_into().unwrap(),
+            );
+        }
+        put(&mut bytes, LFH + 0x40, &bitmap.to_le_bytes());
+        (SyntheticMemory::new(bytes, Vec::new()), layout)
+    }
+
+    const LFH_HEAP_KEY: u64 = 0x55aa_1234_9876_0000;
+    const LFH_KEY: u64 = 0xa5c3_1357;
+
+    /// What a walk makes of [`one_lfh_subsegment`], with the walk checked for complaints: every
+    /// slot in it is ordinary layout.
+    fn walk_one_lfh_subsegment(memory: &SyntheticMemory, layout: &PoolLayout) -> Vec<PoolSpan> {
+        let mut discovery = Discovery::default();
+        discover_segment_context(
+            memory,
+            layout,
+            HEAP + 0x100,
+            0,
+            PoolKind::NonPagedNx,
+            HeapIdentity {
+                pool_state: STATE,
+                heap: HEAP,
+                special: false,
+            },
+            LFH_HEAP_KEY,
+            LFH_KEY,
+            1024,
+            &SharedChunks::default(),
+            &SharedChunks::default(),
+            false,
+            &mut discovery,
+        )
+        .expect("the fixture is readable throughout");
+        assert!(
+            discovery.diagnostics.is_empty(),
+            "{:?}",
+            discovery.diagnostics
+        );
+
+        let walker = SnapshotWalker {
+            memory,
+            layout,
+            traversal_limit: 1024,
+        };
+        let mut snapshot = PoolSnapshot {
+            complete: true,
+            ..PoolSnapshot::default()
+        };
+        walker
+            .walk_discovered_regions(discovery.regions, None, false, &mut snapshot)
+            .expect("the fixture is readable throughout");
+        assert!(
+            snapshot.complete && snapshot.diagnostics.is_empty(),
+            "{:?}",
+            snapshot.diagnostics
+        );
+        snapshot.spans
+    }
+
+    /// The tags of the allocated blocks, which is which slots they are at.
+    fn allocated_tags(spans: &[PoolSpan]) -> Vec<&str> {
+        spans
+            .iter()
+            .filter(|span| span.state == PoolState::Allocated)
+            .map(|span| span.display_tag.as_str())
+            .collect()
+    }
+
+    /// `BlockCount` leaves out the slots `nt` withholds, and those are spread through the
+    /// subsegment rather than collected at its end, so the subsegment runs on past slot
+    /// `BlockCount - 1` and there are blocks there.
+    ///
+    /// Sizing the region by `BlockCount` lost every one of them (glslang/dbgscope#214). In a dump
+    /// of a running ARM64 26100.10248 kernel that was 21,275 blocks, 19,782 of them allocated.
+    /// Asked about one, the walk answered that the address was not covered, which is also what it
+    /// says of memory it could not read, so nothing about the answer showed a block was missing.
+    #[test]
+    fn test_the_blocks_after_an_lfh_subsegments_withheld_slots_are_walked() {
+        let (memory, layout) = one_lfh_subsegment(2, &[0, 24, 25, 26, 50, 75]);
+
+        let spans = walk_one_lfh_subsegment(&memory, &layout);
+
+        // Every slot but the two withheld, which are marked busy and are not allocations.
+        let slots: Vec<_> = (0..LFH_SLOTS)
+            .filter(|slot| ![25, 50].contains(slot))
+            .map(lfh_slot)
+            .collect();
+        let headers: Vec<_> = spans.iter().map(|span| span.header_address).collect();
+        assert_eq!(headers, slots);
+        assert_eq!(allocated_tags(&spans), ["S000", "S024", "S026", "S075"]);
+    }
+
+    /// A subsegment that withholds nothing hands out the slots that lie across a page boundary
+    /// like any other, which on 26100 is every subsegment `ntdll` makes. The header is what decides
+    /// it and not the allocator, so the fixture differs from the one above in what the header says
+    /// and in nothing else.
+    #[test]
+    fn test_an_lfh_subsegment_that_withholds_nothing_has_blocks_across_its_pages() {
+        let (memory, layout) = one_lfh_subsegment(0, &[0, 24, 25, 26, 50, 75]);
+
+        let spans = walk_one_lfh_subsegment(&memory, &layout);
+
+        let headers: Vec<_> = spans.iter().map(|span| span.header_address).collect();
+        assert_eq!(headers, (0..LFH_SLOTS).map(lfh_slot).collect::<Vec<_>>());
+        assert_eq!(
+            allocated_tags(&spans),
+            ["S000", "S024", "S025", "S026", "S050", "S075"]
+        );
     }
 
     /// A page range that is not a subsegment must be walked as page ranges, not rejected.
