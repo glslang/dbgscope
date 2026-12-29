@@ -657,10 +657,15 @@ pub(crate) fn decode_rb_root_for(
     .then_some(pointer)
 }
 
-/// Decode the 60-bit `NextEntry` field packed above the low four reserved bits
-/// in the x64 and ARM64 `_SLIST_HEADER.Region` word.
+/// The first entry of a list, from the `Region` word of an x64 or ARM64 `_SLIST_HEADER`.
+///
+/// `NextEntry` is the word's top 60 bits, and they are the top 60 bits of the entry's address
+/// **where they stand**: an entry is sixteen-byte aligned, so the four bits below are `Reserved`
+/// and clearing them leaves the address. Shifting the field down, as one would an ordinary
+/// bit-field, names an address nothing is mapped at. This did, so no freed-chunk list was ever
+/// followed past its head.
 pub(crate) fn decode_slist_header_next(region: u64) -> u64 {
-    (region as i64 >> 4) as u64
+    region & !0xf
 }
 
 /// Decode the two packed words in `_HEAP_LARGE_ALLOC_DATA`.
@@ -1391,11 +1396,11 @@ mod tests {
         assert_eq!(decode_rb_root(root, tree, false), Some(root));
         assert_eq!(decode_rb_root(root ^ tree, tree, true), Some(root));
         assert_eq!(decode_rb_root(tree, tree, true), Some(0));
-        let slist_entry = 0xffff_8000_0012_3fe0;
-        assert_eq!(
-            decode_slist_header_next((slist_entry << 4) | 3),
-            slist_entry
-        );
+        // A VS delay-free list's `Region` as a 26100.10248 kernel had it, and its first chunk is
+        // at this address less the chunk header. The low four bits are `Reserved`.
+        let region = 0xffff_8a84_4d3c_bc40;
+        assert_eq!(decode_slist_header_next(region), region);
+        assert_eq!(decode_slist_header_next(region | 0xf), region);
         assert_eq!(
             decode_large_allocation(root | 0x1234, (0x2345u64 << 12) | 0xabc),
             Some((root, 0x2345))
