@@ -93,8 +93,9 @@ All notable changes to this project are documented here. The format follows
   allocations short of `!poolused` and is now 19 short. It is also 1,959 over, where it was 988
   over: 1,873 of the blocks it counts were already freed and are waiting on their subsegment's
   delayed-free list, which the walk does not read (windbg-mcp item 97). Without them it is 90 over.
-  A kernel PDB that does not have the field is refused, since a walk without it would report
-  withheld slots as allocations. Every `nt` looked at that has this heap has the field.
+  How far over depends on the moment: in a second dump of the same kernel it was 12,082, and 42
+  without them. A kernel PDB that does not have the field is refused, since a walk without it would
+  report withheld slots as allocations. Every `nt` looked at that has this heap has the field.
 - **The heap walker dropped every LFH block that lies across a page boundary.** On 26100 only
   `nt` withholds those. `ntdll` hands them out, and the walk skipped them for both, so a process's
   LFH blocks longer than a page were all missing. Whether to skip is now read from the subsegment.
