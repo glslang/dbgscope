@@ -557,23 +557,28 @@ fn walk_slist_nodes(
     Ok(nodes)
 }
 
-fn insert_cached_chunk_candidates(
-    cached: &mut HashSet<u64>,
-    entry: u64,
-    pool_header_size: u64,
-    vs_header_size: u64,
-) {
-    cached.insert(entry);
-    let overhead = pool_header_size.saturating_add(vs_header_size);
-    if let Some(header) = entry.checked_sub(overhead) {
-        cached.insert(header);
-        // The lookaside's half of [`PoolRegion::vs_skips_page_end`]: data sixteen bytes into a
-        // page has its pool header at the page start and, under the flag, its chunk header one
-        // unit before where the subtraction above puts it. Both are kept, because this is a
-        // set of candidates and only a chunk decoded at one of them can match.
-        if header & (PAGE_SIZE - 1) == PAGE_SIZE - pool_header_size {
-            cached.insert(header.saturating_sub(VS_UNIT));
-        }
+/// Adds the VS chunk that an entry of a freed-chunk list belongs to.
+///
+/// Being in this set is all that tells such a chunk from a live one: its own header still says
+/// allocated. Both lists link it through the first bytes after that header (ARM64 26100.10248):
+///
+/// * **delay-free** — `nt!RtlpHpVsContextFree+0xe8` pushes the chunk header plus its size;
+/// * **lookaside** — `nt!ExFreeHeapPool+0x7cc` pushes the pool header. That is the same address,
+///   except where [`PoolRegion::vs_skips_page_end`] moved the block to the next page start, and
+///   there the chunk header is one unit further back.
+///
+/// So an entry at a page start has two places its chunk could begin. Both are kept: they are one
+/// unit apart, which is less than any chunk, so no more than one of them can be a chunk.
+fn insert_listed_chunk(cached: &mut HashSet<u64>, layout: &PoolLayout, entry: u64) {
+    let vs_header_size = layout
+        .type_layout("_HEAP_VS_CHUNK_HEADER")
+        .map_or(0, |value| u64::from(value.size));
+    let Some(header) = entry.checked_sub(vs_header_size) else {
+        return;
+    };
+    cached.insert(header);
+    if entry & (PAGE_SIZE - 1) == 0 {
+        cached.insert(header.saturating_sub(VS_UNIT));
     }
 }
 
@@ -635,11 +640,6 @@ fn discover_pool_regions(
     let node_offset = layout.field("_EX_POOL_HEAP_MANAGER_STATE", "PoolNode")?;
     let special_offset = layout.field("_EX_POOL_HEAP_MANAGER_STATE", "SpecialHeaps")?;
     let heaps_offset = layout.field("_EX_HEAP_POOL_NODE", "Heaps")?;
-    let lookasides_offset = layout.field("_EX_HEAP_POOL_NODE", "Lookasides").ok();
-    let dynamic_lookaside_size = layout
-        .type_layout("_RTL_DYNAMIC_LOOKASIDE")
-        .ok()
-        .map(|lookaside| lookaside.size as u64);
     let number = scalar(memory, state_address + number_offset as u64, 4)? as usize;
     if number == 0 || number > 256 {
         return Err(SnapshotError::InvalidData {
@@ -648,8 +648,8 @@ fn discover_pool_regions(
     }
     let mut heaps = Vec::new();
     for numa_node in 0..number {
-        // Four pointer reads per node, up to 256 nodes: bounded, but a thousand round trips
-        // is still seconds on a live link, and the rule is uniform — a loop that reads polls.
+        // Up to 256 nodes: bounded, but a thousand round trips is still seconds on a live link,
+        // and the rule is uniform — a loop that reads polls, the two short ones below included.
         check_budget(memory)?;
         let Some(node_address) = state_address
             .checked_add(node_offset as u64)
@@ -660,7 +660,15 @@ fn discover_pool_regions(
                 .push("pool-node address overflow".into());
             continue;
         };
+        let lookaside_chunks = Arc::new(node_lookaside_chunks(
+            memory,
+            layout,
+            node_address,
+            traversal_limit,
+            &mut discovery.diagnostics,
+        )?);
         for heap_index in 0..4usize {
+            check_budget(memory)?;
             let pointer_address = node_address + heaps_offset as u64 + heap_index as u64 * 8;
             let heap = match scalar(memory, pointer_address, 8) {
                 Ok(value) => value,
@@ -678,22 +686,21 @@ fn discover_pool_regions(
                     2 => PoolKind::Paged,
                     _ => PoolKind::PrototypePaged,
                 };
-                let dynamic_lookaside =
-                    lookasides_offset
-                        .zip(dynamic_lookaside_size)
-                        .and_then(|(offset, size)| {
-                            node_address.checked_add(offset as u64).and_then(|base| {
-                                base.checked_add(u64::from(pool_kind.is_paged()) * size)
-                            })
-                        });
-                heaps.push((heap, numa_node as u16, pool_kind, false, dynamic_lookaside));
+                heaps.push((
+                    heap,
+                    numa_node as u16,
+                    pool_kind,
+                    false,
+                    Arc::clone(&lookaside_chunks),
+                ));
             }
         }
     }
     for (special_index, pool_kind) in SPECIAL_POOL_KINDS.into_iter().enumerate() {
+        check_budget(memory)?;
         let pointer_address = state_address + special_offset as u64 + special_index as u64 * 8;
         match scalar(memory, pointer_address, 8) {
-            Ok(heap) if heap != 0 => heaps.push((heap, 0, pool_kind, true, None)),
+            Ok(heap) if heap != 0 => heaps.push((heap, 0, pool_kind, true, Arc::default())),
             Ok(_) => {}
             Err(error) => discovery.diagnostics.push(format!(
                 "cannot read special pool heap {special_index}: {error}"
@@ -718,7 +725,7 @@ fn discover_pool_regions(
     // Opened before the heaps because every one of them will ask: on a kernel, an allocated
     // page range that holds no subsegment is a big-pool allocation whose tag is only here.
     discovery.big_pages = BigPageTable::open(memory, layout, &mut discovery.diagnostics)?;
-    for (heap_address, numa_node, pool_kind, special, dynamic_lookaside) in heaps {
+    for (heap_address, numa_node, pool_kind, special, lookaside_chunks) in heaps {
         let identity = HeapIdentity {
             pool_state: state_address,
             heap: heap_address,
@@ -731,7 +738,7 @@ fn discover_pool_regions(
             numa_node,
             pool_kind,
             identity,
-            dynamic_lookaside,
+            &lookaside_chunks,
             heap_key,
             lfh_key,
             traversal_limit,
@@ -945,7 +952,7 @@ fn discover_vs_evidence(
     memory: &impl PoolMemory,
     layout: &PoolLayout,
     heap_address: u64,
-    dynamic_lookaside: Option<u64>,
+    lookaside_chunks: &HashSet<u64>,
     limit: usize,
     diagnostics: &mut Vec<String>,
 ) -> Result<(SharedChunks, SharedChunks), SnapshotError> {
@@ -976,13 +983,7 @@ fn discover_vs_evidence(
         );
     }
 
-    let mut cached = HashSet::new();
-    let pool_header_size = layout
-        .type_layout("_POOL_HEADER")
-        .map_or(0, |value| value.size as u64);
-    let vs_header_size = layout
-        .type_layout("_HEAP_VS_CHUNK_HEADER")
-        .map_or(0, |value| value.size as u64);
+    let mut cached = lookaside_chunks.clone();
     if let Ok(list_offset) = layout.field("_HEAP_VS_DELAY_FREE_CONTEXT", "ListHead") {
         for root in &roots {
             // In the inline family the delay-free list sits beside the tree in the context;
@@ -998,17 +999,42 @@ fn discover_vs_evidence(
                 "VS delay-free",
                 diagnostics,
             )? {
-                insert_cached_chunk_candidates(
-                    &mut cached,
-                    entry,
-                    pool_header_size,
-                    vs_header_size,
-                );
+                insert_listed_chunk(&mut cached, layout, entry);
             }
         }
     }
+    Ok((Arc::new(reusable), Arc::new(cached)))
+}
 
-    if let Some(dynamic) = dynamic_lookaside {
+/// The VS chunks waiting on a pool node's two dynamic lookasides.
+///
+/// Both lists, for every heap of the node to look its own chunks up in. A heap names the one it
+/// uses in `_SEGMENT_HEAP.UserContext`, which is where `nt!ExFreeHeapPool` takes it from, and on
+/// ARM64 26100.10248 the paged heap's comes first. This once went by position with the nonpaged
+/// one first, so each heap was searched for the other's chunks and every chunk on a lookaside was
+/// reported allocated. An address belongs to one heap, so nothing here has to say which.
+fn node_lookaside_chunks(
+    memory: &impl PoolMemory,
+    layout: &PoolLayout,
+    node_address: u64,
+    limit: usize,
+    diagnostics: &mut Vec<String>,
+) -> Result<HashSet<u64>, SnapshotError> {
+    let mut cached = HashSet::new();
+    let (Ok(lookasides_offset), Ok(dynamic_lookaside)) = (
+        layout.field("_EX_HEAP_POOL_NODE", "Lookasides"),
+        layout.type_layout("_RTL_DYNAMIC_LOOKASIDE"),
+    ) else {
+        return Ok(cached);
+    };
+    for index in 0..2 {
+        let Some(dynamic) = node_address
+            .checked_add(lookasides_offset as u64)
+            .and_then(|base| base.checked_add(index * u64::from(dynamic_lookaside.size)))
+        else {
+            diagnostics.push("VS dynamic-lookaside address overflow".into());
+            break;
+        };
         let bucket_count = layout
             .field("_RTL_DYNAMIC_LOOKASIDE", "BucketCount")
             .ok()
@@ -1059,20 +1085,12 @@ fn discover_vs_evidence(
                     "VS dynamic-lookaside",
                     diagnostics,
                 )? {
-                    // Lookaside links point at usable data, while delay-free links
-                    // point at the VS chunk header. Keep both page-end header
-                    // candidates; only a decoded chunk at that address can match.
-                    insert_cached_chunk_candidates(
-                        &mut cached,
-                        entry,
-                        pool_header_size,
-                        vs_header_size,
-                    );
+                    insert_listed_chunk(&mut cached, layout, entry);
                 }
             }
         }
     }
-    Ok((Arc::new(reusable), Arc::new(cached)))
+    Ok(cached)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1083,7 +1101,7 @@ fn discover_heap_regions(
     numa_node: u16,
     pool_kind: PoolKind,
     identity: HeapIdentity,
-    dynamic_lookaside: Option<u64>,
+    lookaside_chunks: &HashSet<u64>,
     heap_key: u64,
     lfh_key: u64,
     traversal_limit: usize,
@@ -1096,7 +1114,7 @@ fn discover_heap_regions(
         memory,
         layout,
         heap_address,
-        dynamic_lookaside,
+        lookaside_chunks,
         traversal_limit,
         &mut discovery.diagnostics,
     )?;
@@ -3433,7 +3451,8 @@ pub(crate) fn walk_user_segment_heaps<M: PoolMemory>(
             0,
             PoolKind::NonPagedNx,
             identity,
-            None,
+            // `ntdll` has no dynamic lookasides; only the kernel's pool nodes do.
+            &HashSet::new(),
             heap_key,
             lfh_key,
             traversal_limit,
@@ -6069,8 +6088,10 @@ mod tests {
         put(bytes, address, &value.to_le_bytes());
     }
 
-    fn packed_slist_next(entry: u64) -> u64 {
-        (entry << 4) | 3
+    /// `_SLIST_HEADER.Region`: the first entry's address, with something in the `Reserved` bits
+    /// under it for a decoder to clear.
+    fn slist_region(entry: u64) -> u64 {
+        entry | 3
     }
 
     fn pool_header(bytes: &mut Writes, address: u64, tag: &[u8; 4]) {
@@ -6159,9 +6180,11 @@ mod tests {
         let first_chunk = vs + 0xfe0;
         let cached_chunk = first_chunk + 0x40;
         let free_chunk = cached_chunk + 0x40;
+        // The cached chunk is on the delay-free list below, and its header says allocated because
+        // a real one's still does. So does the lookaside chunk's.
         for (address, allocated) in [
             (first_chunk, true),
-            (cached_chunk, false),
+            (cached_chunk, true),
             (free_chunk, false),
         ] {
             let decoded = (4u64 << 16) | (u64::from(allocated) << 48);
@@ -6177,14 +6200,14 @@ mod tests {
         put_u64(
             &mut bytes,
             delay_head + 8,
-            packed_slist_next(cached_chunk + 0x20),
+            slist_region(cached_chunk + 0x10),
         );
-        put_u64(&mut bytes, cached_chunk + 0x20, 0);
+        put_u64(&mut bytes, cached_chunk + 0x10, 0);
 
         fill(&mut bytes, DYNAMIC_LOOKASIDE, 0x80);
         put_u32(&mut bytes, DYNAMIC_LOOKASIDE + 8, 1);
         let lookaside_chunk = free_chunk + 0x40;
-        let decoded = 4u64 << 16;
+        let decoded = (4u64 << 16) | (1 << 48);
         put_u64(
             &mut bytes,
             lookaside_chunk,
@@ -6195,9 +6218,9 @@ mod tests {
         put_u64(
             &mut bytes,
             lookaside_head + 8,
-            packed_slist_next(lookaside_chunk + 0x20),
+            slist_region(lookaside_chunk + 0x10),
         );
-        put_u64(&mut bytes, lookaside_chunk + 0x20, 0);
+        put_u64(&mut bytes, lookaside_chunk + 0x10, 0);
         put_u32(&mut bytes, lookaside_head + 0x30, 0x40);
 
         fill(&mut bytes, SEGMENT + 0x5000, 0x1000);
@@ -6348,6 +6371,120 @@ mod tests {
         }
         .walk(None)
         .unwrap()
+    }
+
+    /// What each of the fixture's four heaps says of the chunk whose pool header is at `header`.
+    /// They are one heap under four kinds, so each of them holds it.
+    fn states_at(snapshot: &PoolSnapshot, header: u64) -> Vec<(PoolKind, PoolState)> {
+        [
+            PoolKind::NonPagedExecutable,
+            PoolKind::NonPagedNx,
+            PoolKind::Paged,
+            PoolKind::PrototypePaged,
+        ]
+        .into_iter()
+        .filter_map(|kind| {
+            snapshot
+                .spans
+                .iter()
+                .find(|span| span.pool_kind == kind && span.header_address == header)
+                .map(|span| (kind, span.state))
+        })
+        .collect()
+    }
+
+    /// A chunk waiting on a freed-chunk list is not an allocation, and its own header says it is,
+    /// so the list is the only evidence. No such chunk was ever recognised: in a dump of a running
+    /// ARM64 26100.10248 kernel, all 36 on a delay-free list and all 475 the walk placed on a
+    /// lookaside were reported allocated.
+    ///
+    /// Every heap is asked, and with the chunk on each of the node's two lookasides, because each
+    /// heap was once given the one the other uses.
+    #[test]
+    fn test_a_vs_chunk_on_a_freed_chunk_list_is_cached_whichever_heap_holds_it() {
+        let on_the_first = synthetic_memory();
+        let mut on_the_second = synthetic_memory();
+        let lookaside = on_the_first.read_exact(DYNAMIC_LOOKASIDE, 0x80).unwrap();
+        for (at, byte) in lookaside.iter().enumerate() {
+            on_the_second.poke(DYNAMIC_LOOKASIDE + at as u64, 0);
+            on_the_second.poke(DYNAMIC_LOOKASIDE + 0x80 + at as u64, *byte);
+        }
+
+        for memory in [on_the_first, on_the_second] {
+            let snapshot = walk_synthetic(memory);
+
+            for (list, header) in [
+                ("delay-free", SEGMENT + 0x4030),
+                ("lookaside", SEGMENT + 0x40b0),
+            ] {
+                let states = states_at(&snapshot, header);
+                assert_eq!(states.len(), 4, "{list}: {states:?}");
+                assert!(
+                    states
+                        .iter()
+                        .all(|(_, state)| *state == PoolState::CachedFree),
+                    "{list}: {states:?}"
+                );
+            }
+            // The chunk before them is on no list, and stays what its header says.
+            let states = states_at(&snapshot, SEGMENT + 0x3ff0);
+            assert_eq!(states.len(), 4, "{states:?}");
+            assert!(
+                states
+                    .iter()
+                    .all(|(_, state)| *state == PoolState::Allocated),
+                "{states:?}"
+            );
+        }
+    }
+
+    /// The lookaside links a chunk at its pool header, which the allocator moves to the next page
+    /// start for a chunk that would have it end the page. The chunk header is then two units
+    /// before the link and not one: 94 of the 491 entries in the dump named above were at a page
+    /// start.
+    #[test]
+    fn test_a_lookaside_entry_at_a_page_start_is_the_chunk_two_units_before_it() {
+        let mut memory = synthetic_memory();
+        memory.poke(HEAP + 0x300 + 0x38, VS_CONFIG_PAGE_ALIGN as u8);
+        let moved_header = SEGMENT + 0x4000;
+        for (at, byte) in slist_region(moved_header).to_le_bytes().iter().enumerate() {
+            memory.poke(DYNAMIC_LOOKASIDE + 0x40 + 8 + at as u64, *byte);
+        }
+
+        let snapshot = walk_synthetic(memory);
+
+        let states = states_at(&snapshot, moved_header);
+        assert_eq!(states.len(), 4, "{states:?}");
+        assert!(
+            states
+                .iter()
+                .all(|(_, state)| *state == PoolState::CachedFree),
+            "{states:?}"
+        );
+    }
+
+    /// The list is followed past its first chunk, by links that are plain addresses.
+    #[test]
+    fn test_every_chunk_on_a_freed_chunk_list_is_cached() {
+        let mut memory = synthetic_memory();
+        let (first_chunk, cached_chunk) = (SEGMENT + 0x3fe0, SEGMENT + 0x4020);
+        memory.poke(HEAP + 0x300 + 0x10, 2);
+        for (at, byte) in (first_chunk + 0x10).to_le_bytes().iter().enumerate() {
+            memory.poke(cached_chunk + 0x10 + at as u64, *byte);
+        }
+
+        let snapshot = walk_synthetic(memory);
+
+        for header in [cached_chunk + 0x10, first_chunk + 0x10] {
+            let states = states_at(&snapshot, header);
+            assert_eq!(states.len(), 4, "{header:#x}: {states:?}");
+            assert!(
+                states
+                    .iter()
+                    .all(|(_, state)| *state == PoolState::CachedFree),
+                "{header:#x}: {states:?}"
+            );
+        }
     }
 
     #[test]
@@ -6547,35 +6684,40 @@ mod tests {
     /// How many reads a walk may still issue after its budget is spent.
     ///
     /// Not zero: the check sits at the top of each read-issuing loop, so the iteration
-    /// already under way finishes and a few of those loops nest. Measured at 3 against this
+    /// already under way finishes and a few of those loops nest. Measured at 2 against this
     /// fixture, and pinned there rather than rounded up — the number this guards against is
     /// the thousands a single unpolled loop costs, so slack here buys nothing and hides the
     /// next missing check.
-    const OVERSHOOT_ALLOWED: usize = 3;
+    const OVERSHOOT_ALLOWED: usize = 2;
 
     #[test]
     fn test_the_walk_stops_reading_promptly_once_its_budget_is_gone() {
-        let overshoots: Vec<(usize, usize)> = [10, 25, 40, 80, 120, 200, 400]
-            .into_iter()
-            .map(|allowance| {
-                let memory = Impatient::new(allowance);
-                let layout = synthetic_layout();
-                SnapshotWalker {
-                    memory: &memory,
-                    layout: &layout,
-                    traversal_limit: 1024,
-                }
-                .walk(None)
-                .expect("running out of budget is an outcome, not an error");
-                (allowance, memory.reads.get().saturating_sub(allowance))
-            })
+        let reads_within = |allowance: usize| {
+            let memory = Impatient::new(allowance);
+            let layout = synthetic_layout();
+            SnapshotWalker {
+                memory: &memory,
+                layout: &layout,
+                traversal_limit: 1024,
+            }
+            .walk(None)
+            .expect("running out of budget is an outcome, not an error");
+            memory.reads.get()
+        };
+
+        // Every budget the walk can run out of, rather than a sample of them: seven samples all
+        // missed the nine reads in a row that finding the heaps used to make without polling.
+        let whole_walk = reads_within(usize::MAX);
+        let late: Vec<(usize, usize)> = (1..whole_walk)
+            .map(|allowance| (allowance, reads_within(allowance).saturating_sub(allowance)))
+            .filter(|(_, over)| *over > OVERSHOOT_ALLOWED)
             .collect();
 
-        let worst = overshoots.iter().map(|(_, over)| *over).max().unwrap_or(0);
+        assert!(whole_walk > 100, "the fixture took {whole_walk} reads");
         assert!(
-            worst <= OVERSHOOT_ALLOWED,
-            "{worst} reads issued after the deadline (limit {OVERSHOOT_ALLOWED}) — some \
-             read-issuing loop is not polling the budget. (budget, overshoot): {overshoots:?}"
+            late.is_empty(),
+            "more than {OVERSHOOT_ALLOWED} reads issued after the deadline — some read-issuing \
+             loop is not polling the budget. (budget, overshoot): {late:?}"
         );
     }
 
@@ -7686,7 +7828,7 @@ mod tests {
                 0,
                 PoolKind::NonPagedNx,
                 identity,
-                None,
+                &HashSet::new(),
                 0x55aa_1234_9876_0000,
                 0xa5c3_1357,
                 1024,

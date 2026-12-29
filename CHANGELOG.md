@@ -90,15 +90,29 @@ All notable changes to this project are documented here. The format follows
   say so. The region and its bitmap are now sized by `BlockCount + WitheldBlockCount`. In a dump
   of a running ARM64 26100.10248 kernel the walk had missed 21,275 blocks on pages it could read,
   19,782 of them allocated, and now misses none there; added up tag by tag, it was 9,700 nonpaged
-  allocations short of `!poolused` and is now 19 short. A kernel PDB that does not have the field
-  is refused, since a walk without it would report withheld slots as allocations. Every `nt`
-  looked at that has this heap has the field.
+  allocations short of `!poolused` and is now 19 short. It is also 1,959 over, where it was 988
+  over: 1,873 of the blocks it counts were already freed and are waiting on their subsegment's
+  delayed-free list, which the walk does not read (windbg-mcp item 97). Without them it is 90 over.
+  A kernel PDB that does not have the field is refused, since a walk without it would report
+  withheld slots as allocations. Every `nt` looked at that has this heap has the field.
 - **The heap walker dropped every LFH block that lies across a page boundary.** On 26100 only
   `nt` withholds those. `ntdll` hands them out, and the walk skipped them for both, so a process's
   LFH blocks longer than a page were all missing. Whether to skip is now read from the subsegment.
   `examples/user_heap_smoke.rs` could not show this while its only LFH block size was one that
   never crosses; it now allocates four that do, and before the fix 226 of the 835 blocks
   `HeapWalk` called busy were missing.
+- **The pool walker reported a freed VS chunk that was waiting on a list as allocated.** Before the
+  allocator takes a freed chunk back, it can wait on its heap's delay-free list or on one of its
+  pool node's two dynamic lookasides. Its own header says allocated all that time, so the list is
+  the only evidence, and the walk matched no chunk on any of them. It shifted the address in the
+  list head down by four bits where the low four are to be cleared; it looked for the chunk 0 or
+  0x20 bytes before the link, which is 0x10 bytes into it; and it gave each heap the lookaside its
+  node's other heaps use. So `PoolState::CachedFree` was never reported, and `tag_census` counted
+  these chunks as allocations, most of them under whatever the link had written over the tag. The
+  walk's diagnostics did say that a `list depth is 15, but only 1 entries were readable`. In a dump
+  of a running ARM64 26100.10248 kernel, 527 chunks are on such a list. The walk can place 511 of
+  them, and they are now all `CachedFree`; the other 16 come after a page the dump does not have.
+  User heaps were not affected: a process's freed VS chunks read as free before this and after.
 
 ## [0.3.0] - 2026-10-17
 
