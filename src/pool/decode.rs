@@ -290,13 +290,23 @@ pub(crate) fn decode_lfh_offsets(encoded: u32, subsegment: u64, lfh_key: u32) ->
 /// The smallest LFH block the kernel buckets. Anything under it is a misread, not a bucket.
 const LFH_MIN_BLOCK_SIZE: u32 = 8;
 
-/// How an `_HEAP_LFH_SUBSEGMENT` header divides its page range into blocks.
+/// How an `_HEAP_LFH_SUBSEGMENT` header divides its page range into slots.
+///
+/// A **slot** is a block-sized step through the range, and is what the block bitmap is indexed by.
+/// Not every slot is a block: `nt` withholds the ones that would lie across a page boundary, and
+/// `BlockCount` leaves those out while the addresses and the bitmap do not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LfhSubsegment {
     pub block_size: u32,
-    /// Where the first block starts, past the header and block bitmap.
+    /// Where the first slot starts, past the header and block bitmap.
     pub first: usize,
-    pub blocks: usize,
+    /// `BlockCount + WitheldBlockCount`: how many slots the range holds. The withheld ones are
+    /// spread through it rather than collected at its end, so there are blocks past slot
+    /// `BlockCount - 1`.
+    pub slots: usize,
+    /// Whether the allocator withheld any of them, which is also whether a slot lying across a
+    /// page boundary is one it withheld rather than a block it hands out.
+    pub withholds: bool,
 }
 
 /// Why an LFH subsegment header was not believed, and the decoded values that say so.
@@ -314,6 +324,7 @@ pub(crate) struct LfhRejection {
     pub reason: &'static str,
     pub block_size: u32,
     pub blocks: usize,
+    pub withheld: usize,
     pub first: usize,
     pub region_size: usize,
     /// `BlockOffsets.EncodedData` as read, so a rejected header can be re-decoded by hand
@@ -325,24 +336,39 @@ impl fmt::Display for LfhRejection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "{} (block size {:#x}, {} blocks at offset {:#x} of a {:#x} byte range, encoded {:#010x})",
-            self.reason, self.block_size, self.blocks, self.first, self.region_size, self.encoded
+            "{} (block size {:#x}, {} blocks and {} withheld at offset {:#x} of a {:#x} byte range, \
+             encoded {:#010x})",
+            self.reason,
+            self.block_size,
+            self.blocks,
+            self.withheld,
+            self.first,
+            self.region_size,
+            self.encoded
         )
     }
 }
 
 /// Decodes an LFH subsegment header, or says which plausibility check it failed.
 ///
+/// `blocks` and `withheld` are the header's `BlockCount` and `WitheldBlockCount`, and
 /// `region_size` is the byte length the page-range descriptor gave for this range.
-/// `nt!RtlpHpLfhSubsegmentInitialize` picks `BlockCount` by dividing exactly that range by the
-/// bucket's block size after reserving `FirstBlockOffset` for the header and block bitmap, so
-/// `first + blocks * block_size <= region_size` holds by construction. A header that does not
-/// fit is one we misread or one that was mid-rewrite while we read it.
+///
+/// `nt!RtlpHpLfhSubsegmentInitialize` divides that range by the bucket's block size after reserving
+/// `FirstBlockOffset` for the header and block bitmap, and stores the quotient in `BlockCount`; a
+/// range over 64 KB ends in an uncommitted page, which is left out of the division. It then calls
+/// `RtlpHpLfhSubsegmentSetWitheldBlocks`, which marks the slot lying across each page boundary
+/// inside the range, and moves that many out of `BlockCount` into `WitheldBlockCount` (ARM64
+/// 26100.10248). So it is the **sum** that fits the range by construction, and the sum that says
+/// how far the blocks reach: sizing by `BlockCount` stops as many slots short as were withheld, and
+/// most of those are ordinary blocks (glslang/dbgscope#214). A header that does not fit is one we
+/// misread or one that was mid-rewrite while we read it.
 pub(crate) fn decode_lfh_subsegment(
     encoded: u32,
     subsegment: u64,
     lfh_key: u32,
     blocks: usize,
+    withheld: usize,
     region_size: usize,
 ) -> Result<LfhSubsegment, LfhRejection> {
     let (decoded_block_size, decoded_first) = decode_lfh_offsets(encoded, subsegment, lfh_key);
@@ -353,6 +379,7 @@ pub(crate) fn decode_lfh_subsegment(
             reason,
             block_size,
             blocks,
+            withheld,
             first,
             region_size,
             encoded,
@@ -374,13 +401,15 @@ pub(crate) fn decode_lfh_subsegment(
     if first >= region_size {
         return reject("first block offset is past the end of the range");
     }
-    if blocks.saturating_mul(block_size as usize) > region_size - first {
+    let slots = blocks + withheld;
+    if slots.saturating_mul(block_size as usize) > region_size - first {
         return reject("the blocks overrun the range");
     }
     Ok(LfhSubsegment {
         block_size,
         first,
-        blocks,
+        slots,
+        withholds: withheld != 0,
     })
 }
 
@@ -419,12 +448,13 @@ pub(crate) enum LfhBitmap {
     /// `cnt`/`uaddlv` instead of `popcnt`, and `_HEAP_LFH_SUBSEGMENT` has the same offsets on
     /// both — so this arrangement is `nt`'s, not x64 `nt`'s.
     ///
-    /// The `n` those routines size by is `BlockCount + WitheldBlockCount`, so [`Self::bytes_for`]
-    /// sized for `BlockCount` alone stops *inside* the bitmap rather than past its end.
+    /// The `n` those routines size by is `BlockCount + WitheldBlockCount`, which is
+    /// [`LfhSubsegment::slots`] and what [`Self::bytes_for`] and [`Self::normalise`] are given.
+    /// `BlockCount` alone stops *inside* the bitmap, short of blocks that are really there.
     ///
-    /// **Withheld blocks read busy and are not allocations.** `SetWitheldBlocks` sets the bit of
-    /// each block that straddles a page boundary, wherever in the subsegment that falls — they
-    /// are not a block of high slots this can skip.
+    /// **Withheld slots read busy and are not allocations.** `SetWitheldBlocks` sets the bit of
+    /// each slot that straddles a page boundary, wherever in the subsegment that falls — they
+    /// are not a run of high slots this can leave off the end.
     ///
     /// **Confirmed against a live pool**, which no crash dump here could answer — both sample
     /// dumps are minidumps whose `nt!ExPoolState` does not read. Measured on a live x64 kernel
@@ -438,11 +468,11 @@ pub(crate) enum LfhBitmap {
 }
 
 impl LfhBitmap {
-    /// How many bytes of `BlockBitmap` cover `blocks` blocks in this arrangement.
-    pub(crate) fn bytes_for(self, blocks: usize) -> usize {
+    /// How many bytes of `BlockBitmap` cover `slots` slots in this arrangement.
+    pub(crate) fn bytes_for(self, slots: usize) -> usize {
         match self {
-            Self::SplitWord => blocks.div_ceil(32).saturating_mul(8),
-            Self::ContiguousBits => blocks.div_ceil(64).saturating_mul(8),
+            Self::SplitWord => slots.div_ceil(32).saturating_mul(8),
+            Self::ContiguousBits => slots.div_ceil(64).saturating_mul(8),
         }
     }
 
@@ -455,11 +485,11 @@ impl LfhBitmap {
         }
     }
 
-    /// The busy bits of the first `blocks` slots, one bit per slot, which is the only form
+    /// The busy bits of the first `slots` slots, one bit per slot, which is the only form
     /// [`lfh_bitmap_state`] reads. `None` when `bitmap` stops short of a slot's busy bit.
-    pub(crate) fn normalise(self, bitmap: &[u8], blocks: usize) -> Option<Vec<u8>> {
-        let mut busy = vec![0u8; blocks.div_ceil(8)];
-        for slot in 0..blocks {
+    pub(crate) fn normalise(self, bitmap: &[u8], slots: usize) -> Option<Vec<u8>> {
+        let mut busy = vec![0u8; slots.div_ceil(8)];
+        for slot in 0..slots {
             let bit = self.busy_bit(slot)?;
             if (*bitmap.get(bit / 8)? >> (bit % 8)) & 1 != 0 {
                 busy[slot / 8] |= 1 << (slot % 8);
@@ -1028,36 +1058,40 @@ mod tests {
     /// The fixture is built the way `nt!RtlpHpLfhBlockBitmapInitialize` builds one — words
     /// zeroed, the top `(-n) & 63` bits of the last word set as padding — with literal bytes
     /// rather than by calling the code under test, so the test can fail if
-    /// [`LfhBitmap::ContiguousBits`] moves. `n` is `BlockCount + WitheldBlockCount` = 70 + 2,
-    /// so the bitmap is two words and the padding is the top `(-72) & 63` = 56 bits of the
+    /// [`LfhBitmap::ContiguousBits`] moves. `n` is `BlockCount + WitheldBlockCount` = 74 + 2,
+    /// so the bitmap is two words and the padding is the top `(-76) & 63` = 52 bits of the
     /// second.
+    ///
+    /// The two withheld slots are 25 and 50, where `SetWitheldBlocks` puts them for 0xa0-byte
+    /// slots starting 0x50 into a three-page range: it marks the slot across each page boundary,
+    /// not a run at the end. So slots 74 and 75, past `BlockCount`, are blocks.
     ///
     /// The oracle is `nt!RtlpHpLfhSubsegmentCountAllocatedBlocks`: popcount every whole word,
     /// subtract that padding, subtract `WitheldBlockCount`. Nothing in this test computes the
     /// busy slots the way the walker does, so agreeing is evidence rather than a tautology.
     #[test]
     fn test_nts_block_bitmap_is_one_bit_per_block_sixty_four_to_a_word() {
-        const BLOCK_COUNT: usize = 70;
-        const WITHELD: u32 = 2;
-        // Word 0: blocks 0, 3 and 63 busy. Word 1: block 64 busy, then blocks 70 and 71 — the
-        // two withheld ones, which `SetWitheldBlocks` marks busy like any other — and bits
-        // 72..127 set as `Initialize`'s padding.
-        let word0: u64 = (1 << 0) | (1 << 3) | (1 << 63);
-        let word1: u64 =
-            (1 << (64 - 64)) | (1 << (70 - 64)) | (1 << (71 - 64)) | (!0u64 << (72 - 64));
+        const BLOCK_COUNT: usize = 74;
+        const WITHELD: usize = 2;
+        const SLOTS: usize = BLOCK_COUNT + WITHELD;
+        // Word 0: blocks 0, 3 and 63 busy, and slots 25 and 50 withheld, which
+        // `SetWitheldBlocks` marks busy like any other. Word 1: blocks 64 and 75 busy, and bits
+        // 76..127 set as `Initialize`'s padding.
+        let word0: u64 = (1 << 0) | (1 << 3) | (1 << 25) | (1 << 50) | (1 << 63);
+        let word1: u64 = (1 << (64 - 64)) | (1 << (75 - 64)) | (!0u64 << (76 - 64));
         let mut measured = [0u8; 16];
         measured[..8].copy_from_slice(&word0.to_le_bytes());
         measured[8..].copy_from_slice(&word1.to_le_bytes());
 
-        // Two words cover 70 blocks, and the walker reads exactly them.
-        assert_eq!(LfhBitmap::ContiguousBits.bytes_for(BLOCK_COUNT), 16);
+        // Two words cover 76 slots, and the walker reads exactly them.
+        assert_eq!(LfhBitmap::ContiguousBits.bytes_for(SLOTS), 16);
         let normalised = LfhBitmap::ContiguousBits
-            .normalise(&measured, BLOCK_COUNT)
-            .expect("two words cover seventy blocks");
-        let busy = (0..BLOCK_COUNT)
+            .normalise(&measured, SLOTS)
+            .expect("two words cover seventy-six slots");
+        let busy = (0..SLOTS)
             .filter(|&slot| lfh_bitmap_state(&normalised, slot) == Some(PoolState::Allocated))
             .collect::<Vec<_>>();
-        assert_eq!(busy, vec![0, 3, 63, 64]);
+        assert_eq!(busy, vec![0, 3, 25, 50, 63, 64, 75]);
 
         // `nt`'s own count, over the whole bitmap, reached independently of `normalise`.
         let popcount: u32 = measured
@@ -1066,9 +1100,10 @@ mod tests {
             .iter()
             .map(|word| u64::from_le_bytes(*word).count_ones())
             .sum();
-        let padding = (BLOCK_COUNT as u32 + WITHELD).wrapping_neg() & 63;
-        assert_eq!(padding, 56);
-        assert_eq!(popcount - padding - WITHELD, busy.len() as u32);
+        let padding = (SLOTS as u32).wrapping_neg() & 63;
+        assert_eq!(padding, 52);
+        let blocks = busy.iter().filter(|slot| ![25, 50].contains(slot));
+        assert_eq!((popcount - padding) as usize - WITHELD, blocks.count());
 
         // Bit `slot`, not bit `2 * slot`: block 3 must not read as block 1's neighbour. This is
         // the mutation the arrangement is for, so pin it rather than trusting the list above.
@@ -1086,9 +1121,9 @@ mod tests {
             lfh_bitmap_state(&normalised, 65),
             Some(PoolState::ReusableFree)
         );
-        // A bitmap one word short of the blocks claimed is refused, not padded with frees.
+        // A bitmap one word short of the slots claimed is refused, not padded with frees.
         assert_eq!(
-            LfhBitmap::ContiguousBits.normalise(&measured[..8], BLOCK_COUNT),
+            LfhBitmap::ContiguousBits.normalise(&measured[..8], SLOTS),
             None
         );
     }
@@ -1105,7 +1140,7 @@ mod tests {
             (u32::from(block_size) | (u32::from(first) << 16)) ^ lfh_key ^ (subsegment >> 12) as u32
         };
         let decode = |encoded, blocks, region_size| {
-            decode_lfh_subsegment(encoded, subsegment, lfh_key, blocks, region_size)
+            decode_lfh_subsegment(encoded, subsegment, lfh_key, blocks, 0, region_size)
         };
 
         assert_eq!(
@@ -1113,11 +1148,31 @@ mod tests {
             Ok(LfhSubsegment {
                 block_size: 0x70,
                 first: 0x40,
-                blocks: 0x24
+                slots: 0x24,
+                withholds: false,
             })
         );
         // The kernel divides the range exactly, so a header that fills it is not suspicious.
         assert!(decode(encode(0x40, 0x40), 0x3f, 0x1000).is_ok());
+
+        // What has to fit is every slot, the withheld ones too: 76 of 0xa0 bytes from 0x50 end at
+        // 0x2fd0. A range that holds the 74 blocks and not the slots is a header misread.
+        let withholding = |region_size| {
+            decode_lfh_subsegment(encode(0xa0, 0x50), subsegment, lfh_key, 74, 2, region_size)
+        };
+        assert_eq!(
+            withholding(0x3000),
+            Ok(LfhSubsegment {
+                block_size: 0xa0,
+                first: 0x50,
+                slots: 76,
+                withholds: true,
+            })
+        );
+        assert_eq!(
+            withholding(0x2f00).unwrap_err().reason,
+            "the blocks overrun the range"
+        );
 
         let reasons = |cases: &[(u32, usize, usize)]| {
             cases

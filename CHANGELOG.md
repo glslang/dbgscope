@@ -14,6 +14,9 @@ All notable changes to this project are documented here. The format follows
   `Arc<Mutex<_>>` or atomics instead of `Rc<RefCell<_>>` / `Rc<Cell<_>>`.
 - `DbgEngError` gains `NotAReplay`, `InvalidTtdQuery` and `TtdSeekMissed` for the typed TTD
   queries; an exhaustive match adds their arms.
+- Every pool layout fingerprint moves, and every heap one on a build whose `ntdll` has
+  `_HEAP_LFH_SUBSEGMENT.WitheldBlockCount` (seen from 18362 on), because the resolver reads that
+  field now. Re-resolve anything cached by fingerprint.
 
 ### Added
 
@@ -76,6 +79,26 @@ All notable changes to this project are documented here. The format follows
   per resume. `examples/ttd_position_probe.rs` holds the measurements.
 - The library's `windows` dependency adds `Win32_System_Com`, `Win32_System_Ole` and
   `Win32_System_Variant`, which `IModelObject::GetIntrinsicValue` is gated on.
+
+### Fixed
+
+- **The pool walker dropped the last blocks of an LFH subsegment** (#214). `nt` withholds the
+  slots that would lie across a page boundary: it marks them busy and leaves them out of
+  `BlockCount`. They are spread through the subsegment rather than collected at its end, so there
+  are blocks past slot `BlockCount - 1`, and the walk stopped there. `chunk_at` said the address
+  was not covered, `find_tag` and `tag_census` left the block out, and the walk's coverage did not
+  say so. The region and its bitmap are now sized by `BlockCount + WitheldBlockCount`. In a dump
+  of a running ARM64 26100.10248 kernel the walk had missed 21,275 blocks on pages it could read,
+  19,782 of them allocated, and now misses none there; added up tag by tag, it was 9,700 nonpaged
+  allocations short of `!poolused` and is now 19 short. A kernel PDB that does not have the field
+  is refused, since a walk without it would report withheld slots as allocations. Every `nt`
+  looked at that has this heap has the field.
+- **The heap walker dropped every LFH block that lies across a page boundary.** On 26100 only
+  `nt` withholds those. `ntdll` hands them out, and the walk skipped them for both, so a process's
+  LFH blocks longer than a page were all missing. Whether to skip is now read from the subsegment.
+  `examples/user_heap_smoke.rs` could not show this while its only LFH block size was one that
+  never crosses; it now allocates four that do, and before the fix 226 of the 835 blocks
+  `HeapWalk` called busy were missing.
 
 ## [0.3.0] - 2026-10-17
 
