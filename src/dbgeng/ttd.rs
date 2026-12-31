@@ -865,7 +865,8 @@ impl DebugEngine {
     /// memory. Measured: the range has to be one step wide; a range whose two ends are the same
     /// position answers nothing. An instruction that touches no memory answers an empty list.
     ///
-    /// What it says a store *wrote* is not always that: see [`Self::ttd_accesses_in`].
+    /// So do a few that touch it, one that wrote nothing can have a write listed, and the value of
+    /// a write is not always what it wrote: see [`Self::ttd_accesses_in`].
     pub fn ttd_accesses_at(
         &self,
         position: TtdPosition,
@@ -894,6 +895,16 @@ impl DebugEngine {
     /// 42,873 writes that changed the memory they were made to, which was read before and after
     /// each. [`Self::ttd_memory`] gave what was written for all 175. So a caller that needs it asks
     /// there, or reads the memory at the next position.
+    ///
+    /// **And what is listed is not always what was done**, as measured on x64 on 2026-12-30, and on
+    /// ARM64 with TTD 1.11.610.0 the day after:
+    ///
+    /// * an ARM64 exclusive store that failed is listed as a write, of what was there already. The
+    ///   status register it leaves tells: by it, 44 of the 156 in one recording had not stored;
+    /// * some stores are not listed. Of 39 kinds tried on x64 these were `maskmovdqu`,
+    ///   `vmaskmovdqu`, `maskmovq` and `movdir64b`, and on ARM64 `dc zva`, `stnp`, `sttr` and an
+    ///   `st1` whose registers run on from `v31` to `v0`;
+    /// * nor are some loads on ARM64: `ldnp`, `ldpsw`, `ldtr`, `ld1r` and `ld2r`.
     pub fn ttd_accesses_in(
         &self,
         addresses: std::ops::Range<u64>,
@@ -980,9 +991,10 @@ impl DebugEngine {
     ///
     /// **After a miss, the memory shown can be of another time.** The step past a sequence's last
     /// is not there, and asked for from that sequence, TTD goes on to the start of the next with
-    /// other bytes than the next load of them read: for 138 of 949 loads. It shows them until the
-    /// replay moves away. From later positions, and for one that is there, it showed what was read
-    /// every time. So a caller that reads on where a miss came to seeks away first, and then there.
+    /// other bytes than the next load of them read: for 134 of 926 loads. It shows them until the
+    /// replay moves away, and beside them the registers of the place it came to. From later
+    /// positions, and for one that is there, it showed what was read every time. So a caller that
+    /// reads memory where a miss came to seeks away first, and then there.
     ///
     /// This moves the replay, which a caller usually wants undone: [`Self::ttd_excursion`] is the
     /// form that puts it back.
@@ -1052,7 +1064,7 @@ impl DebugEngine {
     /// the one made there, or a later one. It did so for 75 of 1,152 searches from one, and for
     /// none of 384 from a later step. Such an answer is dropped, and the last access is taken from
     /// [`Self::ttd_accesses_in`] instead, going back from the position over twice as many
-    /// sequences at a time.
+    /// sequences at a time. What that list leaves out, or has though it was not done, is so here.
     ///
     /// Searches the whole process, not only the current thread. Bounded the way
     /// [`Self::evaluate_masm_bounded`] is, **all of it under one watchdog**: a correction is
@@ -1124,7 +1136,8 @@ impl DebugEngine {
     /// The step follows the thread, over whatever other threads ran in between. It lands where
     /// `t-` does. For 1,605 of 1,610 steps that was the last instruction TTD lists for the thread
     /// before the position, and for the other five a later position with no instruction listed at
-    /// it. So a caller that needs one asks [`Self::ttd_accesses_at`] whether it is there.
+    /// it. So a caller that needs one asks [`Self::ttd_accesses_at`] whether it is there. On ARM64
+    /// `t-` came to that instruction each of 1,394 times, and this method has not been run.
     ///
     /// **The engine does not answer that `None`.** From a thread's first position it goes to the
     /// start of the recording, on whichever thread began it, and reports a step like any other. So
@@ -1234,7 +1247,10 @@ impl DebugEngine {
     /// * and from that first instruction itself, the answer can be the other thread's, and later
     ///   than the current position. `position` and `unique_thread_id` tell.
     ///
-    /// The first holds on x64 and x86 too. The others were measured there, and not on ARM64.
+    /// The first holds on x64 and x86 too, and the others were measured there. On ARM64, with TTD
+    /// 1.11.610.0, it passed over 88 of 89 writes that changed nothing, all but a recording's first
+    /// instruction. Its answer was a later position each of the 15 times it was asked from a
+    /// recording's first step, and none of the 96 from the first step of another sequence.
     ///
     /// **What `name` stands for is the architecture's.** ARM64 matches it exactly, width included
     /// — `x8` does not find a write to `w8` — so there a caller following bytes through a register
