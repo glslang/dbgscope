@@ -18,7 +18,8 @@
 //!   string), `FunctionAddress`, `ReturnAddress`, `RawReturnValue` and `RawParameters` (four
 //!   words by default — `TTD.DefaultParameterCount` — or as many as the function's symbols
 //!   declare). The `Raw` forms are read because the others are typed objects when the symbols
-//!   carry types, and a function declared to return nothing has an empty `RawReturnValue`;
+//!   carry types: a `Raw` one is then a number of the declared type, or a sentence for what is
+//!   not one ([`TtdCall`]). A function declared to return nothing has an empty `RawReturnValue`;
 //! * a memory record carries `AccessType` (a string), `IP`, `Address`, `Size`, `Value` and the same
 //!   position pair; an event, `Type` and `Position` with a `Module` or `Thread` record beside them;
 //! * calls and accesses come back **in position order**;
@@ -34,10 +35,13 @@ use super::*;
 
 use windows::Win32::Foundation::E_BOUNDS;
 use windows::Win32::System::Diagnostics::Debug::Extensions::{
-    IDataModelManager, IIterableConcept, IModelIterator, IStringDisplayableConcept, ObjectError,
-    ObjectIntrinsic, ObjectNoValue, ObjectSynthetic,
+    CallingConventionUnknown, IDataModelManager, IDebugHostModule2, IDebugHostSymbols,
+    IDebugHostType, IDebugHostType2, IIterableConcept, IModelIterator, IStringDisplayableConcept,
+    IntrinsicVoid, Location, ObjectError, ObjectIntrinsic, ObjectNoValue, ObjectSynthetic,
 };
-use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
+use windows::Win32::System::Variant::{
+    VARENUM, VARIANT, VT_BOOL, VT_BSTR, VT_I1, VT_I2, VT_R4, VT_R8, VT_UI1, VT_UI2, VT_VOID,
+};
 use windows::core::BSTR;
 
 /// The first records a TTD query produced, and how many it produced in all.
@@ -58,21 +62,41 @@ pub struct TtdListing<T> {
 }
 
 /// One call a TTD query found: `@$cursession.TTD.Calls(...)`.
+///
+/// **A value is a number, or it is missing.** Where the function's symbols give its types, a
+/// number is its type's own bits with zeros above them: a negative `int` is `0xfffffffb`, a
+/// `double` its eight bytes, a `bool` 0 or 1. With no types it is the whole word, and whether
+/// that means anything is the caller's knowledge of the function. What TTD gives that is not such
+/// a number, or is not this call's, is missing here rather than passed on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TtdCall {
     /// The function as the model names it, `module!name`.
     pub function: String,
     pub function_address: u64,
     pub return_address: u64,
-    /// The raw return register, or `None` when the function's symbols say it returns nothing —
-    /// measured: a Rust function returning `()` has no `ReturnValue` at all and an empty
-    /// `RawReturnValue`. A function with no type information always has one, since nothing says
-    /// otherwise; whether it means anything is the caller's knowledge of the function.
+    /// What it returned. `None` when its symbols say it returns nothing, and when
+    /// [`Self::return_unread`] says there was something else.
     pub return_value: Option<u64>,
-    /// The argument words the model read at the call, by the platform's calling convention: as
-    /// many as the function's symbols declare when they carry types (one for a measured one-argument
-    /// Rust function), and otherwise `TTD.DefaultParameterCount` of them, which is four.
-    pub parameters: Vec<u64>,
+    /// It returned something that is not passed on: a structure or anything else of over 8 bytes,
+    /// or on x86 a `float` or a `double`, for which TTD gives 0 whatever it was.
+    pub return_unread: bool,
+    /// What it was passed: as many values as its symbols declare, `this` before them, and four
+    /// words (`TTD.DefaultParameterCount`) when they carry no types.
+    ///
+    /// `None` for a structure and for anything else of over 8 bytes, such as an `i128` or some
+    /// of C++'s pointers to member functions, and **for every argument that TTD may have taken
+    /// from the wrong place**. It finds each by counting on from the first, and measured on x64
+    /// and x86 that goes wrong
+    ///
+    /// * in a function that returns one of those, whose first place can hold the address to write
+    ///   it to. TTD gave that address as the first argument, and the first as the second;
+    /// * after an argument that is one. A Rust `&str` takes two places and a `()` none, and on x86
+    ///   what is over 8 bytes takes more than TTD steps over;
+    /// * in a `__vectorcall` function, for which it gave 0 or bytes from elsewhere.
+    ///
+    /// So no argument is given for the first and the last, nor any after such an argument, though
+    /// TTD has many of them right: which those are is not in the record.
+    pub parameters: Vec<Option<u64>>,
     /// The operating system's id for the thread.
     pub thread_id: u32,
     /// TTD's own id for the thread, which, unlike `thread_id`, is never reused in a recording.
@@ -321,13 +345,20 @@ fn collect_listing<I, T, E>(
     }
 }
 
-/// The data model's manager, which is what makes the argument objects a method call takes.
-fn model_manager(engine: &DebugEngine) -> windows::core::Result<IDataModelManager> {
+/// The data model's manager, which is what makes the argument objects a method call takes, and
+/// the debugger under it, which has the symbols.
+fn data_model(engine: &DebugEngine) -> windows::core::Result<(IDataModelManager, IDebugHost)> {
     let access: IHostDataModelAccess = engine.client.cast()?;
     let mut manager = None;
     let mut host = None;
     unsafe { access.GetDataModel(&mut manager, &mut host) }?;
-    manager.ok_or_else(|| windows::core::Error::from_hresult(E_UNEXPECTED))
+    manager
+        .zip(host)
+        .ok_or_else(|| windows::core::Error::from_hresult(E_UNEXPECTED))
+}
+
+fn model_manager(engine: &DebugEngine) -> windows::core::Result<IDataModelManager> {
+    data_model(engine).map(|(manager, _)| manager)
 }
 
 /// A string the model can be handed as a method argument.
@@ -483,27 +514,227 @@ fn key_position(object: &IModelObject, key: &str) -> windows::core::Result<TtdPo
     model_position(&model_key(object, key)?)
 }
 
-/// Every item of an iterable value, as integers.
-fn model_u64s(collection: &IModelObject) -> windows::core::Result<Vec<u64>> {
-    let iterator = iterator_of(collection)?;
-    let mut values = Vec::new();
-    while let Some(item) = next_item(&iterator)? {
-        values.push(model_u64(&item)?);
-    }
-    Ok(values)
+/// What a call record holds for an argument or for what was returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallValue {
+    /// No value, which is what a function declared to return nothing gave back.
+    Nothing,
+    /// An integer, a pointer or a `bool`.
+    Whole(u64),
+    /// A `float`'s bits or a `double`'s.
+    Real(u64),
+    /// Something else. For a structure it is a sentence, `Unsupported: ... size: 8, value 0x5`.
+    /// The number in that is not passed on: it is one word of the structure or the address of a
+    /// copy, cut to the structure's size, and for a structure passed in a vector register it is
+    /// what the integer register in the same place held.
+    Other,
 }
 
-fn read_call(object: &IModelObject) -> windows::core::Result<TtdCall> {
+impl CallValue {
+    fn number(self) -> Option<u64> {
+        match self {
+            Self::Whole(bits) | Self::Real(bits) => Some(bits),
+            Self::Nothing | Self::Other => None,
+        }
+    }
+}
+
+/// A variant's number, as its own type's bits.
+fn variant_value(value: &VARIANT) -> CallValue {
+    // SAFETY: `vt` says which of the union's fields is set, and each arm reads that one.
+    unsafe {
+        let inner = &value.Anonymous.Anonymous;
+        let held = &inner.Anonymous;
+        CallValue::Whole(match inner.vt {
+            VT_I1 => u64::from(held.cVal.cast_unsigned()),
+            VT_UI1 => u64::from(held.bVal),
+            VT_I2 => u64::from(held.iVal.cast_unsigned()),
+            VT_UI2 => u64::from(held.uiVal),
+            VT_I4 => u64::from(held.lVal.cast_unsigned()),
+            VT_UI4 => u64::from(held.ulVal),
+            VT_I8 => held.llVal.cast_unsigned(),
+            VT_UI8 => held.ullVal,
+            VT_BOOL => u64::from(held.boolVal.as_bool()),
+            VT_R4 => return CallValue::Real(u64::from(held.fltVal.to_bits())),
+            VT_R8 => return CallValue::Real(held.dblVal.to_bits()),
+            _ => return CallValue::Other,
+        })
+    }
+}
+
+/// Whether TTD can be asked for a value the debugger carries this way: as nothing, or as one of
+/// the numbers [`variant_value`] reads.
+///
+/// TTD fills in a variant of the type's own carrier and hands it to the model, which copies it.
+/// For an integer of 16 bytes the carrier is an array's (`VT_ARRAY | VT_I8`), so the copy takes
+/// the integer for the array's address, and the access violation ends this process.
+fn can_be_asked_for(carrier: VARENUM) -> bool {
+    let numbers = [
+        VT_I1, VT_UI1, VT_I2, VT_UI2, VT_I4, VT_UI4, VT_I8, VT_UI8, VT_BOOL, VT_R4, VT_R8,
+    ];
+    carrier == VT_VOID || numbers.contains(&carrier)
+}
+
+fn call_value(object: &IModelObject) -> windows::core::Result<CallValue> {
+    let kind = unsafe { object.GetKind() }?;
+    if kind == ObjectNoValue {
+        return Ok(CallValue::Nothing);
+    }
+    if kind != ObjectIntrinsic {
+        return Ok(CallValue::Other);
+    }
+    let mut value = unsafe { object.GetIntrinsicValue() }?;
+    let read = variant_value(&value);
+    let _ = unsafe { VariantClear(&mut value) };
+    Ok(read)
+}
+
+/// What a function's symbols say that bears on reading its calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Declared {
+    /// How many arguments it takes, when TTD cannot be asked for one of them. It then cannot be
+    /// asked for any, because its list of them makes the first on being opened.
+    unaskable: Option<usize>,
+    /// How many of its arguments, from the first, TTD can have right: those before the first of
+    /// over 8 bytes, and none in a `__vectorcall` function.
+    placed: usize,
+    /// It returns something of over 8 bytes.
+    returns_long: bool,
+}
+
+impl Declared {
+    /// What holds for a function with no types, which TTD reads as whole words.
+    const NOTHING: Self = Self {
+        unaskable: None,
+        placed: usize::MAX,
+        returns_long: false,
+    };
+}
+
+/// What the symbols at `address` declare. TTD finds a function's types the same way, by address
+/// and from the same debugger, so two functions at one address are the same one to both.
+fn declared_at(engine: &DebugEngine, address: u64) -> windows::core::Result<Declared> {
+    let (_, host) = data_model(engine)?;
+    let missing = || windows::core::Error::from_hresult(E_UNEXPECTED);
+    let function = unsafe {
+        let symbols: IDebugHostSymbols = host.cast()?;
+        let at = Location {
+            HostDefined: 0,
+            Offset: address,
+        };
+        let module = symbols.FindModuleByLocation(&host.GetCurrentContext()?, at)?;
+        let base = module.GetBaseLocation()?.Offset;
+        let rva = address.checked_sub(base).ok_or_else(missing)?;
+        let (mut symbol, mut past) = (None, 0);
+        module
+            .cast::<IDebugHostModule2>()?
+            .FindContainingSymbolByRVA(rva, &mut symbol, &mut past)?;
+        symbol.ok_or_else(missing)?.GetType()?
+    };
+    let count = unsafe { function.GetFunctionParameterTypeCount() }?;
+    // From here it is a function with types. One of them that does not answer is taken for the
+    // worst it can be, so that nothing is asked for on a guess.
+    let askable = |of: &IDebugHostType| {
+        let (mut kind, mut carrier) = (IntrinsicVoid, 0);
+        // A pointer and a structure have no carrier, and TTD answers for both.
+        unsafe { of.GetIntrinsicType(Some(&mut kind), Some(&mut carrier)) }.is_err()
+            || can_be_asked_for(VARENUM(carrier))
+    };
+    let short = |of: &IDebugHostType| unsafe { of.GetSize() }.is_ok_and(|size| size <= 8);
+    // `this` is an argument to TTD and is not one of the function type's parameters.
+    let this = unsafe {
+        function
+            .cast::<IDebugHostType2>()
+            .and_then(|function| function.GetFunctionInstancePointerType())
+    };
+    let this = usize::from(this.is_ok());
+    let mut declared = Declared::NOTHING;
+    for (index, place) in (0..count).zip(this..) {
+        let argument = unsafe { function.GetFunctionParameterTypeAt(index) };
+        if !argument.as_ref().is_ok_and(askable) {
+            declared.unaskable = Some(this + count as usize);
+        }
+        if !argument.as_ref().is_ok_and(short) {
+            declared.placed = declared.placed.min(place);
+        }
+    }
+    let returns = unsafe { function.GetFunctionReturnType() };
+    declared.returns_long = !returns.is_ok_and(|of| askable(&of) && short(&of));
+    // `__vectorcall` is the one convention the debugger had no name for, measured on x64 and x86
+    // beside `__cdecl`, `__stdcall`, `__fastcall` and a member function's own.
+    if matches!(
+        engine.instruction_set(),
+        InstructionSet::X86 | InstructionSet::Amd64
+    ) && unsafe { function.GetFunctionCallingConvention() }
+        .is_ok_and(|convention| convention == CallingConventionUnknown)
+    {
+        declared.placed = 0;
+    }
+    Ok(declared)
+}
+
+/// The arguments that are where TTD took them from — see [`TtdCall::parameters`]. At most the
+/// first `placed` can be, and none is that comes after one with no number.
+fn arguments(values: Vec<CallValue>, placed: usize) -> Vec<Option<u64>> {
+    let mut known = true;
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            known &= index < placed && value.number().is_some();
+            value.number().filter(|_| known)
+        })
+        .collect()
+}
+
+/// [`TtdCall::return_value`] and [`TtdCall::return_unread`], for what the record holds.
+fn returned(value: CallValue, set: InstructionSet) -> (Option<u64>, bool) {
+    match value {
+        CallValue::Nothing => (None, false),
+        // It comes back on the x87 stack, and TTD gives 0 for it.
+        CallValue::Real(_) if set == InstructionSet::X86 => (None, true),
+        CallValue::Whole(bits) | CallValue::Real(bits) => (Some(bits), false),
+        CallValue::Other => (None, true),
+    }
+}
+
+fn read_call(
+    object: &IModelObject,
+    function_address: u64,
+    declared: Declared,
+    set: InstructionSet,
+) -> windows::core::Result<TtdCall> {
+    let end = key_position(object, "TimeEnd")?;
+    let value = if declared.returns_long {
+        CallValue::Other
+    } else {
+        raw_return_value(object)?
+    };
+    let parameters = match declared.unaskable {
+        Some(count) => vec![None; count],
+        None => {
+            let list = iterator_of(&model_key(object, "RawParameters")?)?;
+            let mut values = Vec::new();
+            while let Some(argument) = next_item(&list)? {
+                values.push(call_value(&argument)?);
+            }
+            // The address to write such a value to can come before the first of them.
+            let shifted = value == CallValue::Other;
+            arguments(values, if shifted { 0 } else { declared.placed })
+        }
+    };
+    let (return_value, return_unread) = returned(value, set);
     Ok(TtdCall {
         function: key_string(object, "Function")?,
-        function_address: key_u64(object, "FunctionAddress")?,
+        function_address,
         return_address: key_u64(object, "ReturnAddress")?,
-        return_value: raw_return_value(object)?,
-        parameters: model_u64s(&model_key(object, "RawParameters")?)?,
+        return_value,
+        return_unread,
+        parameters,
         thread_id: key_u32(object, "ThreadId")?,
         unique_thread_id: key_u32(object, "UniqueThreadId")?,
         start: key_position(object, "TimeStart")?,
-        end: key_position(object, "TimeEnd")?,
+        end,
     })
 }
 
@@ -520,17 +751,9 @@ fn access_value(value: u64, size: u64) -> u64 {
     }
 }
 
-/// A call's `RawReturnValue`, or `None` where there is no value to read — see
-/// [`TtdCall::return_value`]. Only absence is `None`: a value that is there and is not an integer
-/// is an error, as everywhere else here.
-fn raw_return_value(object: &IModelObject) -> windows::core::Result<Option<u64>> {
-    let Ok(value) = model_key(object, "RawReturnValue") else {
-        return Ok(None);
-    };
-    if unsafe { value.GetKind() }? == ObjectNoValue {
-        return Ok(None);
-    }
-    model_u64(&value).map(Some)
+/// A call's `RawReturnValue`, which a record without the key has nothing for.
+fn raw_return_value(object: &IModelObject) -> windows::core::Result<CallValue> {
+    model_key(object, "RawReturnValue").map_or(Ok(CallValue::Nothing), |value| call_value(&value))
 }
 
 fn read_access(object: &IModelObject) -> windows::core::Result<TtdMemoryAccess> {
@@ -780,6 +1003,9 @@ impl DebugEngine {
     /// A pattern is `module!name` and may carry wildcards (`kernelbase!Virtual*`). Several
     /// patterns are one query whose calls come back in one position order. `limit` caps the
     /// records kept, not the count — see [`TtdListing`] — and `timeout_ms` of 0 means unbounded.
+    ///
+    /// What a call was passed and returned is TTD's account of it, less what is not so: see
+    /// [`TtdCall`]. TTD is not asked for an integer of 16 bytes, because that ends the process.
     pub fn ttd_calls(
         &self,
         patterns: &[&str],
@@ -791,6 +1017,8 @@ impl DebugEngine {
                 "a call query needs at least one function pattern".into(),
             ));
         }
+        let set = self.instruction_set();
+        let declared = RefCell::new(HashMap::new());
         self.ttd_listing(
             "querying TTD calls",
             timeout_ms,
@@ -803,7 +1031,15 @@ impl DebugEngine {
                     .collect::<windows::core::Result<Vec<_>>>()?;
                 invoke(&engine.ttd_root("@$cursession.TTD")?, "Calls", &arguments)
             },
-            read_call,
+            |call| {
+                let function = key_u64(call, "FunctionAddress")?;
+                // A function the debugger has no type for is one TTD has none for either.
+                let declared = *declared
+                    .borrow_mut()
+                    .entry(function)
+                    .or_insert_with(|| declared_at(self, function).unwrap_or(Declared::NOTHING));
+                read_call(call, function, declared, set)
+            },
         )
     }
 
@@ -1417,6 +1653,100 @@ mod tests {
         assert_eq!(access_value(u64::MAX, 8), u64::MAX);
         assert_eq!(access_value(u64::MAX, 16), u64::MAX);
         assert_eq!(access_value(u64::MAX, 0), 0);
+    }
+
+    /// A variant of `carrier` whose union holds `held`.
+    fn variant(carrier: VARENUM, held: u64) -> VARIANT {
+        let mut variant: VARIANT = unsafe { std::mem::zeroed() };
+        let inner = unsafe { &mut *variant.Anonymous.Anonymous };
+        inner.vt = carrier;
+        inner.Anonymous.ullVal = held;
+        variant
+    }
+
+    #[test]
+    fn test_a_call_value_is_its_types_own_bits() {
+        // Above each value is what a narrower one leaves in the union, which is not part of it.
+        let cases = [
+            (VT_I1, 0xaaaa_aaaa_aaaa_aafb, CallValue::Whole(0xfb)),
+            (VT_UI1, 0xaaaa_aaaa_aaaa_aafe, CallValue::Whole(0xfe)),
+            (VT_I2, 0xaaaa_aaaa_aaaa_fed4, CallValue::Whole(0xfed4)),
+            (VT_UI2, 0xaaaa_aaaa_aaaa_fff0, CallValue::Whole(0xfff0)),
+            (VT_I4, 0xaaaa_aaaa_c000_0005, CallValue::Whole(0xc000_0005)),
+            (VT_UI4, 0xaaaa_aaaa_ffff_fff1, CallValue::Whole(0xffff_fff1)),
+            (VT_I8, -7i64 as u64, CallValue::Whole(0xffff_ffff_ffff_fff9)),
+            (VT_UI8, u64::MAX, CallValue::Whole(u64::MAX)),
+            (VT_BOOL, 0xaaaa_aaaa_aaaa_ffff, CallValue::Whole(1)),
+            (VT_BOOL, 0xaaaa_aaaa_aaaa_0000, CallValue::Whole(0)),
+            (VT_R4, 0xaaaa_aaaa_bfc0_0000, CallValue::Real(0xbfc0_0000)),
+            (
+                VT_R8,
+                2.5f64.to_bits(),
+                CallValue::Real(0x4004_0000_0000_0000),
+            ),
+            // A structure's sentence, and an integer of 16 bytes as TTD would carry it.
+            (VT_BSTR, 0, CallValue::Other),
+            (VARENUM(0x2014), 0, CallValue::Other),
+        ];
+        for (carrier, held, read) in cases {
+            assert_eq!(variant_value(&variant(carrier, held)), read, "{carrier:?}");
+        }
+    }
+
+    #[test]
+    fn test_ttd_is_asked_for_nothing_it_would_carry_as_anything_but_a_number() {
+        // Measured: what the debugger names for `i128` and for `u128`.
+        assert!(!can_be_asked_for(VARENUM(0x2014)));
+        assert!(!can_be_asked_for(VARENUM(0x2015)));
+        // Every type there is, and an array of it, a pointer to it and a vector of it.
+        let flags = [0, 0x1000, 0x2000, 0x4000];
+        let carriers = flags
+            .into_iter()
+            .flat_map(|flag| (0..=73).map(move |of| flag | of));
+        for carrier in carriers.map(VARENUM) {
+            let is_read = variant_value(&variant(carrier, 0)) != CallValue::Other;
+            assert_eq!(
+                can_be_asked_for(carrier),
+                is_read || carrier == VT_VOID,
+                "{carrier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_an_argument_that_may_be_misplaced_is_not_passed_on() {
+        let (one, two) = (CallValue::Whole(1), CallValue::Real(2));
+        assert_eq!(
+            arguments(vec![one, two, one], usize::MAX),
+            [Some(1), Some(2), Some(1)]
+        );
+        assert_eq!(
+            arguments(vec![one, CallValue::Other, two], usize::MAX),
+            [Some(1), None, None],
+            "a structure may take any number of places"
+        );
+        assert_eq!(
+            arguments(vec![one, two, two], 1),
+            [Some(1), None, None],
+            "the second is a number to TTD and over 8 bytes to the symbols"
+        );
+        assert_eq!(
+            arguments(vec![one, two], 0),
+            [None, None],
+            "the first place may hold where to write what is returned"
+        );
+    }
+
+    #[test]
+    fn test_an_x86_float_that_was_returned_is_not_passed_on() {
+        let (x64, x86) = (InstructionSet::Amd64, InstructionSet::X86);
+        let (whole, real) = (CallValue::Whole(5), CallValue::Real(6));
+        assert_eq!(returned(whole, x64), (Some(5), false));
+        assert_eq!(returned(real, x64), (Some(6), false));
+        assert_eq!(returned(whole, x86), (Some(5), false));
+        assert_eq!(returned(real, x86), (None, true), "left in st0");
+        assert_eq!(returned(CallValue::Other, x64), (None, true));
+        assert_eq!(returned(CallValue::Nothing, x64), (None, false));
     }
 
     #[test]
