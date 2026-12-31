@@ -74,8 +74,8 @@ pub struct TtdCall {
     pub function: String,
     pub function_address: u64,
     pub return_address: u64,
-    /// What it returned. `None` when its symbols say it returns nothing, and when
-    /// [`Self::return_unread`] says there was something else.
+    /// What it returned. `None` when its symbols say it returns nothing, when TTD found no return
+    /// (see [`Self::end`]), and when [`Self::return_unread`] says there was something else.
     pub return_value: Option<u64>,
     /// It returned something that is not passed on: a structure or anything else of over 8 bytes,
     /// or on x86 a `float` or a `double`, for which TTD gives 0 whatever it was.
@@ -103,8 +103,10 @@ pub struct TtdCall {
     pub unique_thread_id: u32,
     /// The call, before the callee's first instruction runs.
     pub start: TtdPosition,
-    /// The return.
-    pub end: TtdPosition,
+    /// The return, or `None` where TTD found none. It finds none for a call still running when
+    /// the recording ended, nor for one during which the same function was called again from the
+    /// same place, as most of a recursion's calls are, though those did return.
+    pub end: Option<TtdPosition>,
 }
 
 /// What a memory access did, as the model's `AccessType` names it.
@@ -687,9 +689,21 @@ fn arguments(values: Vec<CallValue>, placed: usize) -> Vec<Option<u64>> {
         .collect()
 }
 
+/// [`TtdCall::end`], for what the record holds. A return that TTD did not find is at its own
+/// marker for "after the end", `FFFFFFFFFFFFFFFE:FFFFFFFFFFFFFFFE`, which is no position.
+fn return_position(end: TtdPosition) -> Option<TtdPosition> {
+    (end.sequence != u64::MAX - 1).then_some(end)
+}
+
 /// [`TtdCall::return_value`] and [`TtdCall::return_unread`], for what the record holds.
-fn returned(value: CallValue, set: InstructionSet) -> (Option<u64>, bool) {
+fn returned(
+    value: CallValue,
+    end: Option<TtdPosition>,
+    set: InstructionSet,
+) -> (Option<u64>, bool) {
     match value {
+        // TTD gives 0 for a return it did not find.
+        _ if end.is_none() => (None, false),
         CallValue::Nothing => (None, false),
         // It comes back on the x87 stack, and TTD gives 0 for it.
         CallValue::Real(_) if set == InstructionSet::X86 => (None, true),
@@ -704,7 +718,7 @@ fn read_call(
     declared: Declared,
     set: InstructionSet,
 ) -> windows::core::Result<TtdCall> {
-    let end = key_position(object, "TimeEnd")?;
+    let end = return_position(key_position(object, "TimeEnd")?);
     let value = if declared.returns_long {
         CallValue::Other
     } else {
@@ -723,7 +737,7 @@ fn read_call(
             arguments(values, if shifted { 0 } else { declared.placed })
         }
     };
-    let (return_value, return_unread) = returned(value, set);
+    let (return_value, return_unread) = returned(value, end, set);
     Ok(TtdCall {
         function: key_string(object, "Function")?,
         function_address,
@@ -1738,15 +1752,28 @@ mod tests {
     }
 
     #[test]
-    fn test_an_x86_float_that_was_returned_is_not_passed_on() {
+    fn test_a_return_ttd_does_not_have_is_not_passed_on() {
         let (x64, x86) = (InstructionSet::Amd64, InstructionSet::X86);
         let (whole, real) = (CallValue::Whole(5), CallValue::Real(6));
-        assert_eq!(returned(whole, x64), (Some(5), false));
-        assert_eq!(returned(real, x64), (Some(6), false));
-        assert_eq!(returned(whole, x86), (Some(5), false));
-        assert_eq!(returned(real, x86), (None, true), "left in st0");
-        assert_eq!(returned(CallValue::Other, x64), (None, true));
-        assert_eq!(returned(CallValue::Nothing, x64), (None, false));
+        let end = return_position(TtdPosition {
+            sequence: 0x97,
+            steps: 0,
+        });
+        assert_eq!(returned(whole, end, x64), (Some(5), false));
+        assert_eq!(returned(real, end, x64), (Some(6), false));
+        assert_eq!(returned(whole, end, x86), (Some(5), false));
+        assert_eq!(returned(real, end, x86), (None, true), "left in st0");
+        assert_eq!(returned(CallValue::Other, end, x64), (None, true));
+        assert_eq!(returned(CallValue::Nothing, end, x64), (None, false));
+
+        // The end TTD gives a call it found no return for, with a value of 0 beside it.
+        let none = return_position(TtdPosition {
+            sequence: 0xffff_ffff_ffff_fffe,
+            steps: 0xffff_ffff_ffff_fffe,
+        });
+        assert_eq!(none, None);
+        assert_eq!(returned(CallValue::Whole(0), none, x64), (None, false));
+        assert_eq!(returned(CallValue::Other, none, x64), (None, false));
     }
 
     #[test]
