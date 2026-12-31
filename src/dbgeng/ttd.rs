@@ -235,6 +235,18 @@ pub struct TtdAccessAt {
     pub unique_thread_id: u32,
 }
 
+impl From<TtdMemoryAccess> for TtdAccessAt {
+    fn from(access: TtdMemoryAccess) -> Self {
+        Self {
+            position: access.start,
+            kind: access.kind,
+            address: access.address,
+            size: access.size,
+            unique_thread_id: access.unique_thread_id,
+        }
+    }
+}
+
 /// A register write found by searching back from the current position:
 /// `@$curthread.TTD.PrevRegisterWrite(...)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -615,6 +627,36 @@ fn unseen_from(here: TtdPosition) -> Option<TtdPosition> {
     }
 }
 
+/// The last access before `here`, from what the model's search back from there `found`.
+///
+/// That is the last one if it is before `here` at all. If it is not, `last_in` is asked for the
+/// last in one stretch `[from, to)` after another, going back from `unread` — what lies between
+/// that and `here` has been read by then. Each stretch has twice as many sequences as the one
+/// after it: a list from the start of the recording could be of every access there was to a stack
+/// slot.
+fn last_before<E>(
+    found: Option<TtdAccessAt>,
+    here: TtdPosition,
+    unread: TtdPosition,
+    mut last_in: impl FnMut(TtdPosition, TtdPosition) -> Result<Option<TtdAccessAt>, E>,
+) -> Result<Option<TtdAccessAt>, E> {
+    if found.as_ref().is_none_or(|found| found.position < here) {
+        return Ok(found);
+    }
+    let (mut to, mut sequences) = (unread, 1u64);
+    while (to.sequence, to.steps) != (0, 0) {
+        let from = TtdPosition {
+            sequence: to.sequence.saturating_sub(sequences),
+            steps: 0,
+        };
+        if let Some(last) = last_in(from, to)? {
+            return Ok(Some(last));
+        }
+        (to, sequences) = (from, sequences.saturating_mul(2));
+    }
+    Ok(None)
+}
+
 /// Whether a search's answer is its "nothing found": measured, `PrevMemoryAccess` answers an
 /// object with no value rather than failing. A synthetic object without the field every hit
 /// carries is treated the same way, because that is what an empty answer looks like once the
@@ -965,7 +1007,7 @@ impl DebugEngine {
 
     /// The last access of the kinds `access` names to `[address, address + size)` before the
     /// current position: `@$curprocess.TTD.PrevMemoryAccess(mask, address, size)`, corrected for
-    /// the one access that search does not see. `None` when there is none in the recording.
+    /// the two things that search gets wrong. `None` when there is none in the recording.
     ///
     /// **The model's search skips the instruction one step before the position it is asked
     /// from**, measured 2026-12-14 on TTD 1.11.610.0: a byte stored at `37:E3B` was invisible from
@@ -977,8 +1019,14 @@ impl DebugEngine {
     /// there touched it. At the first step of a sequence the whole previous sequence is read that
     /// way, since a step count cannot be taken back across a sequence.
     ///
+    /// **From the first step of a sequence it can also answer an access that is not before it**:
+    /// the one made there, or a later one. It did so for 75 of 1,152 searches from one, and for
+    /// none of 384 from a later step. Such an answer is dropped, and the last access is taken from
+    /// [`Self::ttd_accesses_in`] instead, going back from the position over twice as many
+    /// sequences at a time.
+    ///
     /// Searches the whole process, not only the current thread. Bounded the way
-    /// [`Self::evaluate_masm_bounded`] is, **both halves under one watchdog**: the correction is
+    /// [`Self::evaluate_masm_bounded`] is, **all of it under one watchdog**: a correction is
     /// no cheaper than the search — at a sequence's first step it reads the whole sequence before
     /// — so leaving it outside the bound would let it overrun `timeout_ms` and answer as if it had
     /// not. Measured once, from `39:0` in the probe's trace with a 1 ms bound: the range query
@@ -997,18 +1045,17 @@ impl DebugEngine {
         let here = self.ttd_position()?.ok_or(DbgEngError::NotAReplay)?;
         let letters = access.letters();
         self.bounded_symbol_call(timeout_ms, || {
+            let end = address.saturating_add(size.max(1));
+            let last_in = |from, to| -> Result<Option<TtdAccessAt>, DbgEngError> {
+                let listed = self.ttd_accesses_in(address..end, from, to, access)?;
+                Ok(listed.into_iter().next_back().map(TtdAccessAt::from))
+            };
+            let mut unread = here;
             if let Some(from) = unseen_from(here) {
-                let end = address.saturating_add(size.max(1));
-                let skipped = self.ttd_accesses_in(address..end, from, here, access)?;
-                if let Some(last) = skipped.last() {
-                    return Ok(Some(TtdAccessAt {
-                        position: last.start,
-                        kind: last.kind.clone(),
-                        address: last.address,
-                        size: last.size,
-                        unique_thread_id: last.unique_thread_id,
-                    }));
+                if let Some(last) = last_in(from, here)? {
+                    return Ok(Some(last));
                 }
+                unread = from;
             }
             let search = || -> windows::core::Result<Option<TtdAccessAt>> {
                 let manager = model_manager(self)?;
@@ -1033,10 +1080,11 @@ impl DebugEngine {
                     unique_thread_id: key_u32(&found, "UniqueThreadId")?,
                 }))
             };
-            search().map_err(|source| DbgEngError::Context {
+            let found = search().map_err(|source| DbgEngError::Context {
                 operation: "searching back for a memory access".into(),
                 source,
-            })
+            })?;
+            last_before(found, here, unread, last_in)
         })
     }
 
@@ -1098,6 +1146,57 @@ mod tests {
         // A step count cannot be taken back across a sequence, so all of the previous one.
         assert_eq!(unseen_from(at(0x38, 0)), Some(at(0x37, 0)));
         assert_eq!(unseen_from(at(0, 0)), None);
+    }
+
+    #[test]
+    fn test_an_answer_that_is_not_before_the_position_is_replaced_by_the_last_that_is() {
+        let at = |sequence, steps| TtdPosition { sequence, steps };
+        let write = |position| TtdAccessAt {
+            position,
+            kind: TtdAccessKind::Write,
+            address: 0x1000,
+            size: 8,
+            unique_thread_id: 2,
+        };
+        // The last of `writes` before `here` where the model answered `answer`, and how many lists
+        // that took.
+        let last = |here, writes: &[TtdPosition], answer: Option<TtdPosition>| {
+            let mut lists = 0;
+            let unread = unseen_from(here).unwrap();
+            let found = last_before(answer.map(write), here, unread, |from, to| {
+                lists += 1;
+                let within = writes.iter().filter(|&&made| from <= made && made < to);
+                Ok::<_, ()>(within.max().copied().map(write))
+            });
+            (found.unwrap().map(|found| found.position), lists)
+        };
+
+        let here = at(0x40, 0);
+        let writes = [at(2, 9), at(0x31, 7), at(0x31, 8), here, at(0x40, 3)];
+        for not_before in [at(0x40, 3), here] {
+            assert_eq!(last(here, &writes, Some(not_before)).0, Some(at(0x31, 8)));
+        }
+        // One that is before it is the model's to give, and so is that there is none.
+        let before = Some(at(0x31, 8));
+        assert_eq!(last(here, &writes, before), (before, 0));
+        assert_eq!(last(here, &writes, None), (None, 0));
+
+        // No position lies between two lists, and they are few.
+        for here in [here, at(0x41, 0), at(0x40, 5), at(0, 5)] {
+            let unread = unseen_from(here).unwrap();
+            let earlier =
+                (0..=here.sequence).flat_map(|sequence| [at(sequence, 0), at(sequence, 3)]);
+            for made in earlier.filter(|&made| made < unread) {
+                let (found, lists) = last(here, &[made, here], Some(here));
+                assert_eq!(found, Some(made), "from {here}");
+                assert!(lists <= 7, "{made} from {here} took {lists}");
+            }
+            assert_eq!(last(here, &[here], Some(here)).0, None);
+        }
+
+        // A list that was cut short is no answer.
+        let cut = last_before(Some(write(here)), here, at(0x3f, 0), |_, _| Err("aborted"));
+        assert_eq!(cut, Err("aborted"));
     }
 
     #[test]
