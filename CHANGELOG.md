@@ -49,6 +49,13 @@ All notable changes to this project are documented here. The format follows
   of each register. The element was in text before, and for a list it was not given at all. The
   copies from one vector register to another that were left unread are decoded as well: `mov`,
   `fmov` between two scalar registers, `ins` from a lane, and `dup` of a lane to a scalar register.
+- `TtdCall` gives what a call was passed and what it returned as numbers, each its own type's bits
+  where the function's symbols give types, and `None` for what is missing: structures and anything
+  else of over 8 bytes, arguments that TTD may have taken from the wrong place, and a `float` or a
+  `double` that x86 code returned. TTD gives numbers for some of those, and `TtdCall` says when they
+  are wrong. `return_unread` tells a value that was not passed on from there being none. A call whose
+  return TTD did not find has no `end` and no `return_value`. TTD is not asked for an integer of 16
+  bytes, which ends the process. `examples/ttd_values_probe.rs` is the record.
 - `DebugEngine::write_memory` reports partial virtual writes; `write_integer_register` preserves
   the register's native integer width, rejects engine-declared subregisters, and returns readback;
   and the typed event-filter APIs list, change, add, and remove DbgEng event and exception filters.
