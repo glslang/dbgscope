@@ -116,7 +116,7 @@ fn main() {
         .iter()
         .zip(flag_writes.iter().skip(2))
     {
-        let buffer = call.parameters[1];
+        let buffer = call.parameters[1].expect("`WriteFile` takes no structure");
         println!("{copy} flag: buffer {buffer:#x}, written at {}", call.start);
         let excursion = engine.ttd_excursion(|engine| walk_one_hop(engine, call.start, buffer));
         println!("  landing: {:?}", excursion.map(|(_, landing)| landing));
