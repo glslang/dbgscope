@@ -657,6 +657,16 @@ fn last_before<E>(
     Ok(None)
 }
 
+/// Whether the thread with the system id `id` that is at `position` ran nothing before it.
+///
+/// By that thread's life as well as its id, which the system can give to a new thread once the
+/// one that had it has ended.
+fn ran_nothing_before(threads: &[TtdThreadSpan], id: u32, position: TtdPosition) -> bool {
+    threads
+        .iter()
+        .any(|span| span.thread.id == id && (span.lifetime.0..=span.active.0).contains(&position))
+}
+
 /// Whether a search's answer is its "nothing found": measured, `PrevMemoryAccess` answers an
 /// object with no value rather than failing. A synthetic object without the field every hit
 /// carries is treated the same way, because that is what an empty answer looks like once the
@@ -1088,6 +1098,90 @@ impl DebugEngine {
         })
     }
 
+    /// Steps the replay back by one instruction of the current thread and answers the position it
+    /// landed at: `DEBUG_STATUS_REVERSE_STEP_INTO`, the status behind the debugger's `t-`. `None`
+    /// when the thread ran nothing earlier.
+    ///
+    /// The step follows the thread, over whatever other threads ran in between. It lands where
+    /// `t-` does. For 1,702 of 1,707 steps that was the last instruction TTD lists for the thread
+    /// before the position, and for the other five a later position with no instruction listed at
+    /// it. So a caller that needs one asks [`Self::ttd_accesses_at`] whether it is there.
+    ///
+    /// **The engine does not answer that `None`.** From a thread's first position it goes to the
+    /// start of the recording, on whichever thread began it, and reports a step like any other. So
+    /// [`Self::ttd_threads`] is asked first, and the replay is not moved.
+    ///
+    /// A step that was cut short before it landed has no value, and the replay is put back where it
+    /// was. `timeout_ms` means what it does to [`Self::run_to_address`]: zero breaks in at once,
+    /// where to the searches here it is no bound.
+    pub fn ttd_step_back(
+        &self,
+        timeout_ms: u32,
+    ) -> Result<Bounded<Option<TtdPosition>>, DbgEngError> {
+        let operation = self.begin_operation();
+        // Before the first read of the model, every one of which fails under a break left pending.
+        self.drain_an_unowned_break(Some(operation.id));
+        let from = self.require_replay()?;
+        let thread = self.current_thread_system_id()?;
+        if ran_nothing_before(&self.ttd_threads()?, thread, from) {
+            return Ok(Bounded {
+                value: Some(None),
+                cut_short: None,
+            });
+        }
+        let mark = self.replay_mark();
+        let failed = |source| DbgEngError::Context {
+            operation: format!("stepping the replay back from {from}"),
+            source,
+        };
+        unsafe {
+            self.control
+                .SetExecutionStatus(DEBUG_STATUS_REVERSE_STEP_INTO)
+        }
+        .map_err(failed)?;
+        let mut cut_short = self
+            .pump(Bound::Watchdog(timeout_ms), &operation)?
+            .cut_short(timeout_ms);
+        let mut landed = None;
+        if cut_short.is_none() {
+            let now = self.require_replay();
+            // A host's break can still arrive while that is read, and fails the read.
+            cut_short = operation.cut_short_by(false, timeout_ms);
+            landed = match cut_short {
+                Some(_) => now.ok(),
+                None => Some(now?),
+            };
+        }
+        if cut_short.is_some() {
+            let _ = self.interrupted();
+        }
+        let Some(landed) = landed else {
+            return match self.rewind_replay(mark) {
+                Some(ReplayLanding::Rewound { .. }) => Ok(Bounded {
+                    value: None,
+                    cut_short,
+                }),
+                Some(ReplayLanding::NotRewound { left_at, .. }) => {
+                    Err(DbgEngError::TtdSeekMissed {
+                        asked: from,
+                        arrived: left_at,
+                    })
+                }
+                None => Err(DbgEngError::NotAReplay),
+            };
+        };
+        if landed < from && self.current_thread_system_id()? == thread {
+            return Ok(Bounded {
+                value: Some(Some(landed)),
+                cut_short,
+            });
+        }
+        Err(failed(windows::core::Error::new(
+            E_UNEXPECTED,
+            format!("it came to {landed}, which is not an earlier position of its thread"),
+        )))
+    }
+
     /// The last write to the register `name` on the current thread before the current position:
     /// `@$curthread.TTD.PrevRegisterWrite(name)`. `None` when there is none.
     ///
@@ -1197,6 +1291,35 @@ mod tests {
         // A list that was cut short is no answer.
         let cut = last_before(Some(write(here)), here, at(0x3f, 0), |_, _| Err("aborted"));
         assert_eq!(cut, Err("aborted"));
+    }
+
+    #[test]
+    fn test_a_thread_has_run_nothing_before_its_own_first_position() {
+        let at = |sequence, steps| TtdPosition { sequence, steps };
+        let span = |unique_id, id, lifetime, active| TtdThreadSpan {
+            thread: TtdThread { unique_id, id },
+            lifetime,
+            active,
+        };
+        // The third has the id of the first, which had ended.
+        let threads = [
+            span(2, 0x10, (at(5, 0), at(0x30, 0)), (at(7, 0), at(0x2f, 4))),
+            span(3, 0x20, (at(8, 0), at(0x60, 0)), (at(9, 0), at(0x5f, 1))),
+            span(
+                4,
+                0x10,
+                (at(0x40, 0), at(0x60, 0)),
+                (at(0x42, 0), at(0x5e, 0)),
+            ),
+        ];
+        for (id, first) in [(0x10, at(7, 0)), (0x20, at(9, 0)), (0x10, at(0x42, 0))] {
+            assert!(ran_nothing_before(&threads, id, first));
+            assert!(!ran_nothing_before(&threads, id, at(first.sequence, 1)));
+        }
+        // It exists before it runs, and the last can be of the first thread's instructions.
+        assert!(ran_nothing_before(&threads, 0x10, at(6, 0)));
+        assert!(!ran_nothing_before(&threads, 0x10, at(0x2f, 4)));
+        assert!(!ran_nothing_before(&threads, 0x30, at(7, 0)));
     }
 
     #[test]

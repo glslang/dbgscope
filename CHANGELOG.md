@@ -27,9 +27,11 @@ All notable changes to this project are documented here. The format follows
   stops at a bound with the count it had. Alongside them: `ttd_threads`, `ttd_lifetime`,
   `ttd_seek` (confirmed arrival), `ttd_excursion` (put back where it was, reporting the
   `ReplayLanding`), `ttd_accesses_at` / `ttd_accesses_in` (`MemoryForPositionRange`, which with the
-  execute kind lists the instructions that ran), and the bounded searches back
-  `ttd_previous_access` and `ttd_previous_register_write`. Measured on TTD 1.11.610.0, both of the
-  model's searches back ignore the instruction one step before the position they are asked from;
+  execute kind lists the instructions that ran), the bounded searches back
+  `ttd_previous_access` and `ttd_previous_register_write`, and `ttd_step_back`, which steps the
+  current thread back by one instruction and answers where that landed, or that the thread ran
+  nothing earlier. Measured on TTD 1.11.610.0, both of the model's searches back ignore the
+  instruction one step before the position they are asked from;
   `ttd_previous_access` reads that step itself, and `ttd_previous_register_write` documents it for
   its callers. On TTD 1.11.617.0 the search for an access also answered one that was not before the
   position, for 75 of 1,152 searches from the first step of a sequence; `ttd_previous_access` takes
