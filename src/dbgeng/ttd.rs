@@ -1122,7 +1122,7 @@ impl DebugEngine {
     /// when the thread ran nothing earlier.
     ///
     /// The step follows the thread, over whatever other threads ran in between. It lands where
-    /// `t-` does. For 1,702 of 1,707 steps that was the last instruction TTD lists for the thread
+    /// `t-` does. For 1,605 of 1,610 steps that was the last instruction TTD lists for the thread
     /// before the position, and for the other five a later position with no instruction listed at
     /// it. So a caller that needs one asks [`Self::ttd_accesses_at`] whether it is there.
     ///
@@ -1140,15 +1140,28 @@ impl DebugEngine {
         let operation = self.begin_operation();
         // Before the first read of the model, every one of which fails under a break left pending.
         self.drain_an_unowned_break(Some(operation.id));
-        let from = self.require_replay()?;
-        let thread = self.current_thread_system_id()?;
-        if ran_nothing_before(&self.ttd_threads()?, thread, from) {
+        let before = || -> Result<_, DbgEngError> {
+            let from = self.require_replay()?;
+            let thread = self.current_thread_system_id()?;
+            let first = ran_nothing_before(&self.ttd_threads()?, thread, from);
+            Ok((from, thread, first, self.replay_mark()))
+        };
+        let before = before();
+        // A host's break can arrive while those are read, and fails the reads.
+        if let Some(cut_short) = operation.cut_short_by(false, timeout_ms) {
+            let _ = self.interrupted();
+            return Ok(Bounded {
+                value: None,
+                cut_short: Some(cut_short),
+            });
+        }
+        let (from, thread, first, mark) = before?;
+        if first {
             return Ok(Bounded {
                 value: Some(None),
                 cut_short: None,
             });
         }
-        let mark = self.replay_mark();
         let failed = |source| DbgEngError::Context {
             operation: format!("stepping the replay back from {from}"),
             source,
