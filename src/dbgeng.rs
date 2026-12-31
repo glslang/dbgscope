@@ -585,6 +585,10 @@ impl InterruptHandle {
     /// [`Interruption::OnRequest`]. [`BreakRequest::NothingRunning`] is the honest answer when
     /// there is no such operation — the break still goes, and DbgEng discards a pending request
     /// when the next `Execute` begins (measured; see `test_stale_interrupt_effect_on_the_next_command`).
+    /// Until then a memory read fails with `0xD000013A` and a typed TTD query with `E_ABORT`, each
+    /// time it is asked. [`DebugEngine::interrupted`] consumes the request, and
+    /// [`DebugEngine::ttd_step_back`] does so first. Measured on two recordings, and the read on a
+    /// dump as well.
     ///
     /// **Both halves happen under one lock, and that is the fix rather than a detail**
     /// (dbgscope#135 half A). The old shape stored an engine-wide flag and then called
