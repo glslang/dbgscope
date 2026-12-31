@@ -900,7 +900,8 @@ impl DebugEngine {
     /// ARM64 with TTD 1.11.610.0 the day after:
     ///
     /// * an ARM64 exclusive store that failed is listed as a write, of what was there already. The
-    ///   status register it leaves tells: by it, 44 of the 156 in one recording had not stored;
+    ///   status register it leaves tells, unless that is `wzr`: by it, 44 of the 156 in one
+    ///   recording had not stored;
     /// * some stores are not listed. Of 39 kinds tried on x64 these were `maskmovdqu`,
     ///   `vmaskmovdqu`, `maskmovq` and `movdir64b`, and on ARM64 `dc zva`, `stnp`, `sttr` and an
     ///   `st1` whose registers run on from `v31` to `v0`;
