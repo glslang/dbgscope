@@ -22,11 +22,11 @@
 //!   access in TTD's list every time.
 //! * `values`: the range query gave what was replaced for 175 of 42,873 writes that changed what
 //!   was there, and `ttd_memory` gave what was written for all of those.
-//! * `step`: the method landed where `t-` does all 1,707 times, and on the thread's last listed
-//!   instruction for all but five, which came to a later position with none. 396 more were from
+//! * `step`: the method landed where `t-` does all 1,610 times, and on the thread's last listed
+//!   instruction for all but five, which came to a later position with none. 375 more were from
 //!   where the thread had run nothing yet, and it said so. `t-` went to the recording's start.
-//! * `bounds`: of 6,500 steps given 0, 1 or 5 ms, or broken into before or during, each was either
-//!   cut short and put back or landed where it does without.
+//! * `bounds`: of 6,582 steps given 0, 1 or 5 ms, or broken into before they began, as they did or
+//!   later, each was either cut short and put back or landed where it does without.
 //! * `registers`: from the first step of a sequence, 23 of 316 answers were another thread's, 21
 //!   of them later. From other steps, 20 of 416 named the first instruction of a sequence that had
 //!   not written the register, each time after another thread ran.
@@ -36,11 +36,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use dbgscope::dbgeng::{
-    DebugEngine, InstructionSet, Operand, RegisterValue, TtdAccessKind, TtdAccessMask,
-    TtdMemoryAccess, TtdPosition,
+    BreakRequest, DebugEngine, InstructionSet, Operand, RegisterValue, TtdAccessKind,
+    TtdAccessMask, TtdMemoryAccess, TtdPosition,
 };
 
 const WAIT_MS: u32 = 60_000;
@@ -465,6 +467,7 @@ impl Run<'_> {
                 "1 ms",
                 "5 ms",
                 "a break before it",
+                "a break as it begins",
                 "a break during it",
             ] {
                 if self.stand(from, None) != Some((from, on)) {
@@ -477,6 +480,28 @@ impl Run<'_> {
                     "a break before it" => {
                         handle.interrupt().expect("ask for a break");
                         e.ttd_step_back(WAIT_MS)
+                    }
+                    // Asked for until it is filed against the step, which is while that still
+                    // reads where the replay is. The asking has to end with the step, which on a
+                    // busy machine can be over before the other thread has had a turn.
+                    "a break as it begins" => {
+                        let (both, over) = (Barrier::new(2), AtomicBool::new(false));
+                        let step = std::thread::scope(|threads| {
+                            threads.spawn(|| {
+                                both.wait();
+                                while !over.load(Relaxed)
+                                    && handle.interrupt().unwrap() == BreakRequest::NothingRunning
+                                {
+                                    std::hint::spin_loop();
+                                }
+                            });
+                            both.wait();
+                            let step = e.ttd_step_back(WAIT_MS);
+                            over.store(true, Relaxed);
+                            step
+                        });
+                        let _ = e.interrupted();
+                        step
                     }
                     "a break during it" => {
                         let host = std::thread::spawn(move || {
