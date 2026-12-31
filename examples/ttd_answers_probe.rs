@@ -31,8 +31,9 @@
 //!   of them later. From other steps, 20 of 416 named the first instruction of a sequence that had
 //!   not written the register, each time after another thread ran.
 //! * `seeks`: asked from within a sequence for the step past its last, the replay came to the start
-//!   of the next and showed other bytes than the first load of them there read, for 138 of 949.
-//!   From later positions, and asked for that start itself, it showed what was read every time.
+//!   of the next and showed other bytes than the first load of them there read, for 134 of 926.
+//!   The registers were that start's, all 239 times. From later positions, and asked for that
+//!   start itself, it showed what was read every time.
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -615,6 +616,25 @@ impl Run<'_> {
                 continue;
             };
             let past = at(end.sequence, end.steps + 1);
+            let registers = |to| {
+                let _ = e.ttd_seek(end);
+                let _ = e.ttd_seek(to);
+                let thread = e.current_thread_system_id().unwrap();
+                let shown = e.register_values().unwrap();
+                (e.ttd_position().unwrap(), thread, format!("{shown:x?}"))
+            };
+            let (missed, there) = (registers(past), registers(start));
+            if missed.0 == there.0 {
+                let said = if missed == there {
+                    "THE SAME"
+                } else {
+                    "OTHERS"
+                };
+                self.saw(
+                    format!("the registers after a miss, and after a seek there: {said}"),
+                    || format!("{past} came to {start}"),
+                );
+            }
             let mut touched: Vec<std::ops::Range<u64>> = Vec::new();
             for load in self.early(sequence, 40, TtdAccessMask::parse("rw").unwrap()) {
                 let bytes = load.address..load.address + load.size;
