@@ -23,9 +23,12 @@
 //!   position pair; an event, `Type` and `Position` with a `Module` or `Thread` record beside them;
 //! * calls and accesses come back **in position order**;
 //! * `PrevMemoryAccess` answers an object with no value when nothing matches, rather than an
-//!   error, and `PrevRegisterWrite` matches a register's **exact name**: asked for `x8`, it skipped
-//!   a write to `w8` and answered an older one. Vector registers (`q0`, `v0`) are refused as
-//!   invalid names.
+//!   error.
+//!
+//! **Some of what TTD answers is not what was asked for**, and each method says which of it it
+//! makes up for and which it passes on. Measured 2026-12-31 on x64 and x86 (dbgeng
+//! 10.0.29661.1004, TTD 1.11.617.0, over twelve recordings made by TTD 1.11.584.0), where nothing
+//! else is said; `examples/ttd_answers_probe.rs` is the record.
 
 use super::*;
 
@@ -173,6 +176,9 @@ pub struct TtdMemoryAccess {
     pub address: u64,
     pub size: u64,
     /// The bytes read or written, as the model's integer — little-endian, `size` bytes of it.
+    ///
+    /// Of a write that was asked for by position it is now and then what the write replaced: see
+    /// [`DebugEngine::ttd_accesses_in`].
     pub value: u64,
     /// The instruction that made the access.
     pub instruction: u64,
@@ -858,6 +864,8 @@ impl DebugEngine {
     /// architecture and for every addressing form — a pre-indexed `ldr`, a `movs`, a `push` of
     /// memory. Measured: the range has to be one step wide; a range whose two ends are the same
     /// position answers nothing. An instruction that touches no memory answers an empty list.
+    ///
+    /// What it says a store *wrote* is not always that: see [`Self::ttd_accesses_in`].
     pub fn ttd_accesses_at(
         &self,
         position: TtdPosition,
@@ -881,6 +889,11 @@ impl DebugEngine {
     /// of a register TTD's register search will not name (the vector registers, measured on
     /// ARM64) by decoding the instructions that ran before a position. Keep the window short when
     /// the address range is wide: it is unbounded in what it returns.
+    ///
+    /// **A write's [`TtdMemoryAccess::value`] is now and then the one it replaced**: for 175 of
+    /// 42,873 writes that changed the memory they were made to, which was read before and after
+    /// each. [`Self::ttd_memory`] gave what was written for all 175. So a caller that needs it asks
+    /// there, or reads the memory at the next position.
     pub fn ttd_accesses_in(
         &self,
         addresses: std::ops::Range<u64>,
@@ -964,6 +977,12 @@ impl DebugEngine {
     /// not match — a seek the model accepted and did not complete would leave every read that
     /// follows answering about somewhere else. The current thread becomes whichever thread the
     /// model selects there; [`Self::current_thread_system_id`] says which.
+    ///
+    /// **After a miss, the memory shown can be of another time.** The step past a sequence's last
+    /// is not there, and asked for from that sequence, TTD goes on to the start of the next with
+    /// other bytes than the next load of them read: for 138 of 949 loads. It shows them until the
+    /// replay moves away. From later positions, and for one that is there, it showed what was read
+    /// every time. So a caller that reads on where a miss came to seeks away first, and then there.
     ///
     /// This moves the replay, which a caller usually wants undone: [`Self::ttd_excursion`] is the
     /// form that puts it back.
@@ -1182,20 +1201,37 @@ impl DebugEngine {
         )))
     }
 
-    /// The last write to the register `name` on the current thread before the current position:
-    /// `@$curthread.TTD.PrevRegisterWrite(name)`. `None` when there is none.
+    /// The model's answer to what last wrote the register `name` on the current thread before the
+    /// current position: `@$curthread.TTD.PrevRegisterWrite(name)`.
     ///
-    /// **`name` is matched exactly, width included** — measured, `x8` does not find a write to
-    /// `w8` — so a caller following bytes through a register asks for every name that overlaps
-    /// them and takes the latest. Vector registers are refused by the model as invalid names.
+    /// **It is passed on as it comes, and is not always that write**:
     ///
-    /// **And it does not see a write made by the instruction one step before the current
-    /// position**, the same blind spot as [`Self::ttd_previous_access`]'s: measured from `37:E3B`,
-    /// the search for `w8` skipped the `ldrb w8,[x8]` at `37:E3A` and answered the `ldr x8,[sp]`
-    /// at `37:E39`; from `37:E3C` it found `37:E3A`. Unlike memory, no range query can name a
-    /// register's writer, so this is not corrected here: a caller that needs that step decodes the
-    /// instruction there (the execute access [`Self::ttd_accesses_at`] reports for it) and reads
-    /// what it wrote.
+    /// * the instruction one step before the current position is not seen, the same blind spot as
+    ///   [`Self::ttd_previous_access`]'s: measured on ARM64 from `37:E3B`, the search for `w8`
+    ///   skipped the `ldrb w8,[x8]` at `37:E3A` and answered the `ldr x8,[sp]` at `37:E39`; from
+    ///   `37:E3C` it found `37:E3A`. Unlike memory, no range query can name a register's writer, so
+    ///   this is not corrected here: a caller that needs that step decodes the instruction there
+    ///   (the execute access [`Self::ttd_accesses_at`] reports for it) and reads what it wrote;
+    /// * a write that left the register as it was is passed over, so what comes back is the last
+    ///   *change*;
+    /// * where nothing wrote it, the thread's first position comes back rather than `None`, as if
+    ///   what the thread began with had been written there;
+    /// * where another thread ran just before a sequence, the first instruction of that sequence
+    ///   can come back though it did not write the register. Its decoding tells;
+    /// * and from that first instruction itself, the answer can be the other thread's, and later
+    ///   than the current position. `position` and `unique_thread_id` tell.
+    ///
+    /// The first holds on x64 and x86 too. The others were measured there, and not on ARM64.
+    ///
+    /// **What `name` stands for is the architecture's.** ARM64 matches it exactly, width included
+    /// — `x8` does not find a write to `w8` — so there a caller following bytes through a register
+    /// asks for every name that overlaps them and takes the latest; vector registers are refused
+    /// as invalid names. On x64 and x86 it stands for the bytes it covers, whatever name they were
+    /// written through: `rax` finds a write to `al`. x64 takes `xmm0`, for its low eight bytes; x86
+    /// refuses it.
+    ///
+    /// **It can leave the replay elsewhere**: one step earlier when asked from any but the first
+    /// step of a sequence, and later with an answer that is. [`Self::ttd_excursion`] puts it back.
     pub fn ttd_previous_register_write(
         &self,
         name: &str,
