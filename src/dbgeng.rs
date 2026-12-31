@@ -3302,7 +3302,8 @@ pub struct RegisterOperand {
     /// registers, where an instruction may touch part of one: the `xmm1` in `movss xmm0,xmm1` is
     /// 16 bytes here while the copy moves four. A general-purpose spelling has no such gap — `ax`
     /// *is* two bytes — which is the case this field exists for, and a caller reasoning about
-    /// vector lanes needs the mnemonic rather than this.
+    /// vector lanes needs the mnemonic rather than this, or [`VectorOperand`] where an A64
+    /// instruction names the lanes.
     pub width: u32,
 }
 
@@ -3322,6 +3323,76 @@ impl std::ops::Deref for RegisterOperand {
 
     fn deref(&self) -> &Self::Target {
         &self.name
+    }
+}
+
+/// A vector register an A64 instruction names by its elements, `v1.16b` or `v17.d[1]`, or the list
+/// of them a structure load or store takes: `{v0.4s,v1.4s}`, `{v0.s,v1.s}[1]`.
+///
+/// **Which bytes of the register moved is what these say and [`RegisterOperand`] cannot.**
+/// `umov x8,v17.d[1]` copies the upper eight bytes of `v17`, and `ld1 {v0.s}[1],[x1]` writes four
+/// of `v0` and keeps the other twelve. [`Self::bytes`] is that range.
+///
+/// It is for each register of a list alike. What the list does not say is which of them an element
+/// in memory belongs to, and the mnemonic does: `ld1` fills one register after another, and `ld2`
+/// deals elements out to its two in turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorOperand {
+    /// The registers named, in order, each as the whole of it. More than one is a list, and its
+    /// numbers wrap: `v0` comes after `v31`.
+    pub registers: Vec<RegisterOperand>,
+    /// How many bytes one element is: 1 for `b`, 2 for `h`, 4 for `s`, 8 for `d`.
+    pub element: u32,
+    /// Which elements of each register.
+    pub lanes: Lanes,
+}
+
+/// Which elements of a vector register a [`VectorOperand`] names.
+///
+/// The two also differ in what a write through them leaves of the rest of the register. The lower
+/// half by itself, `v1.8b`, clears the upper one; a single element keeps every other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lanes {
+    /// This many, from the lowest: all sixteen for `v1.16b`, and the lower eight for `v1.8b`.
+    All(u32),
+    /// This one, counted from the lowest: the upper of two for `v17.d[1]`.
+    One(u32),
+}
+
+impl VectorOperand {
+    /// The bytes of each register that are named, counted from its lowest: 8 to 16 for
+    /// `v17.d[1]`, and 0 to 8 for `v1.8b`.
+    pub fn bytes(&self) -> std::ops::Range<u32> {
+        match self.lanes {
+            Lanes::All(count) => 0..count * self.element,
+            Lanes::One(lane) => lane * self.element..(lane + 1) * self.element,
+        }
+    }
+}
+
+/// As the engine prints it, except for a list of one register. The engine puts that in braces too,
+/// `{v0.s}[1]`, and this writes `v0.s[1]`.
+impl std::fmt::Display for VectorOperand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let element = match self.element {
+            1 => 'b',
+            2 => 'h',
+            4 => 's',
+            _ => 'd',
+        };
+        let (count, lane) = match self.lanes {
+            Lanes::All(count) => (count.to_string(), String::new()),
+            Lanes::One(lane) => (String::new(), format!("[{lane}]")),
+        };
+        let named: Vec<_> = self
+            .registers
+            .iter()
+            .map(|register| format!("{register}.{count}{element}"))
+            .collect();
+        match named.as_slice() {
+            [one] => write!(f, "{one}{lane}"),
+            list => write!(f, "{{{}}}{lane}", list.join(",")),
+        }
     }
 }
 
@@ -3516,6 +3587,9 @@ pub enum Operand {
     Immediate(u64),
     /// A memory reference.
     Memory(MemoryOperand),
+    /// A vector register named by its elements, or a list of them. A64 only, x86 having no such
+    /// spelling. A scalar one, `d0`, is a [`Self::Register`].
+    Vector(VectorOperand),
     /// The absolute destination of a direct branch or call, computed from the relative
     /// displacement the encoding carries.
     Target(u64),

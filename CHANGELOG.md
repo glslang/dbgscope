@@ -14,6 +14,9 @@ All notable changes to this project are documented here. The format follows
   `Arc<Mutex<_>>` or atomics instead of `Rc<RefCell<_>>` / `Rc<Cell<_>>`.
 - `DbgEngError` gains `NotAReplay`, `InvalidTtdQuery` and `TtdSeekMissed` for the typed TTD
   queries; an exhaustive match adds their arms.
+- `Operand` gains `Vector`; an exhaustive match adds its arm. What was the text
+  `Operand::Other("v17.d[1]")` or `Operand::Other("{v0, v1}")` is one now, and so is the register
+  `dup` fills. Its `Display` gives the text, with the elements: `{v0.4s,v1.4s}`.
 - Every pool layout fingerprint moves, and every heap one on a build whose `ntdll` has
   `_HEAP_LFH_SUBSEGMENT.WitheldBlockCount` (seen from 18362 on), because the resolver reads that
   field now. Re-resolve anything cached by fingerprint.
@@ -40,6 +43,12 @@ All notable changes to this project are documented here. The format follows
   another time after a seek that missed, is said on the methods it comes through. The model's own
   error sentence is carried in the error rather than a bare
   `HRESULT`. `examples/ttd_query_probe.rs` and `examples/ttd_answers_probe.rs` are the record.
+- **An A64 instruction that moves vector elements says which.** `Operand::Vector` gives the
+  registers a structure load or store, `ins`, `dup`, `umov`, `smov` or an upper-half `fmov` names,
+  how wide their elements are, and which of them it moves; `VectorOperand::bytes` is that as a range
+  of each register. The element was in text before, and for a list it was not given at all. The
+  copies from one vector register to another that were left unread are decoded as well: `mov`,
+  `fmov` between two scalar registers, `ins` from a lane, and `dup` of a lane to a scalar register.
 - `DebugEngine::write_memory` reports partial virtual writes; `write_integer_register` preserves
   the register's native integer width, rejects engine-declared subregisters, and returns readback;
   and the typed event-filter APIs list, change, add, and remove DbgEng event and exception filters.
@@ -89,6 +98,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- An A64 structure load or store of one lane comes back unread where bits are set that an element
+  that wide does not use. Those have to be zero, and a word with one set is no instruction, but it
+  was decoded as one of some lane. A 26100 ARM64 kernel has twelve in its code sections, among them
+  the text `ad M`.
 - **The pool walker dropped the last blocks of an LFH subsegment** (#214). `nt` withholds the
   slots that would lie across a page boundary: it marks them busy and leaves them out of
   `BlockCount`. They are spread through the subsegment rather than collected at its end, so there

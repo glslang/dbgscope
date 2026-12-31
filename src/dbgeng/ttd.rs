@@ -904,8 +904,9 @@ impl DebugEngine {
     ///   recording had not stored;
     /// * some stores are not listed. Of 39 kinds tried on x64 these were `maskmovdqu`,
     ///   `vmaskmovdqu`, `maskmovq` and `movdir64b`, and on ARM64 `dc zva`, `stnp`, `sttr` and an
-    ///   `st1` whose registers run on from `v31` to `v0`;
-    /// * nor are some loads on ARM64: `ldnp`, `ldpsw`, `ldtr`, `ld1r` and `ld2r`.
+    ///   `st1`, `st2` or `st4` whose registers run on from `v31` to `v0`;
+    /// * nor are some loads on ARM64: `ldnp`, `ldpsw`, `ldtr`, `ld1r` to `ld4r`, and an `ld1`,
+    ///   `ld2` or `ld4` whose registers run on like that.
     pub fn ttd_accesses_in(
         &self,
         addresses: std::ops::Range<u64>,
