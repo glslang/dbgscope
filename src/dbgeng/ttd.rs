@@ -1020,6 +1020,13 @@ impl DebugEngine {
     ///
     /// What a call was passed and returned is TTD's account of it, less what is not so: see
     /// [`TtdCall`]. TTD is not asked for an integer of 16 bytes, because that ends the process.
+    ///
+    /// **Listing a call of a 32-bit program can damage this process**, when the function's symbols
+    /// give its types and it takes something long by value. Before it is asked for one, TTD copies
+    /// a call's arguments into a record with 8 bytes for each, or 32 if that is more. One of over
+    /// 8 bytes takes 4 more than its size, rounded up to 8, so 32 bytes alone run past the end, as
+    /// do 16 and two others. It was so for each of 34 lists of arguments in x86 recordings and for
+    /// none in x64 ones, and what followed was usually nothing and sometimes the end of the process.
     pub fn ttd_calls(
         &self,
         patterns: &[&str],
