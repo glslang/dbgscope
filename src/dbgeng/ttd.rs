@@ -1676,13 +1676,14 @@ mod tests {
         assert_eq!(access_value(u64::MAX, 0), 0);
     }
 
-    /// A variant of `carrier` whose union holds `held`.
-    fn variant(carrier: VARENUM, held: u64) -> VARIANT {
+    /// A variant of `carrier` whose union holds `held`. It is never dropped: a drop calls
+    /// `VariantClear`, which Miri cannot run, and which would free what a pointer in `held` names.
+    fn variant(carrier: VARENUM, held: u64) -> std::mem::ManuallyDrop<VARIANT> {
         let mut variant: VARIANT = unsafe { std::mem::zeroed() };
         let inner = unsafe { &mut *variant.Anonymous.Anonymous };
         inner.vt = carrier;
         inner.Anonymous.ullVal = held;
-        variant
+        std::mem::ManuallyDrop::new(variant)
     }
 
     #[test]
