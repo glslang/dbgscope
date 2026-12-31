@@ -35,8 +35,11 @@ All notable changes to this project are documented here. The format follows
   `ttd_previous_access` reads that step itself, and `ttd_previous_register_write` documents it for
   its callers. On TTD 1.11.617.0 the search for an access also answered one that was not before the
   position, for 75 of 1,152 searches from the first step of a sequence; `ttd_previous_access` takes
-  the last one before it from TTD's list instead. The model's own error sentence is carried in the
-  error rather than a bare `HRESULT`. `examples/ttd_query_probe.rs` is the record.
+  the last one before it from TTD's list instead. What else the register search gets wrong, that a
+  write listed by position can carry the value it replaced, and that a replay can show memory of
+  another time after a seek that missed, is said on the methods it comes through. The model's own
+  error sentence is carried in the error rather than a bare
+  `HRESULT`. `examples/ttd_query_probe.rs` and `examples/ttd_answers_probe.rs` are the record.
 - `DebugEngine::write_memory` reports partial virtual writes; `write_integer_register` preserves
   the register's native integer width, rejects engine-declared subregisters, and returns readback;
   and the typed event-filter APIs list, change, add, and remove DbgEng event and exception filters.
