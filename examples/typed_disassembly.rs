@@ -10,8 +10,8 @@
 //! **On ARM64 the `Other` count is not expected to be zero, and that is the contract rather than a
 //! shortfall.** An `Other` there is an operand kind this type has no shape for, named rather than
 //! dropped — a system register (`s3_0_c1_c0_0`), a barrier's domain (`sy`), a shift folded into an
-//! arithmetic operand (`lsl #0x38`), a vector lane (`v17.d[1]`) — and the instruction around one is
-//! fully decoded. The run prints what each was, so that stays visible.
+//! arithmetic operand (`lsl #0x38`) — and the instruction around one is fully decoded. The run
+//! prints what each was, so that stays visible.
 //!
 //! What says an **instruction** was not read is [`Operand::Undecoded`], which is the whole operand
 //! list and names the space it came from. That is the count dbgscope#170 was about, and over an
@@ -22,10 +22,10 @@
 //! IOCTL map rests on.
 //!
 //! Measured on `mountmgr!MountMgrDeviceControl` in the 26100 **ARM64** kernel dump: 582
-//! instructions walked, no unknown flow, the two decode paths agreeing on every one of them, six
-//! `Other` operands — three shift modifiers, two post-index amounts and a vector lane, every one
-//! of them a *named* operand kind and none of them an instruction left unshaped — and five
-//! recovered control codes.
+//! instructions walked, no unknown flow, the two decode paths agreeing on every one of them, five
+//! `Other` operands — three shift modifiers and two post-index amounts, every one of them a
+//! *named* operand kind and none of them an instruction left unshaped — and five recovered control
+//! codes.
 //! The compare that recovers them is `cmp w19,#0x6DC,lsl #0xC`, which is the shifted literal
 //! dbgscope#170 was about: the immediate has to reach the caller as `0x6dc000` and not as
 //! `0x6dc`, or the map is of a driver that accepts nothing.

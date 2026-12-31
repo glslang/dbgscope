@@ -39,8 +39,8 @@
 //! That table counts encodings this decoder does not read. The opposite question — encodings it
 //! reads that the architecture does not allocate — was measured once the review rounds kept
 //! reaching it, by decoding all 4,294,967,296 words twice and keeping every one this shapes and
-//! the generated table refuses. **86 mnemonics, 88,276,608 words, 2.1% of the encoding space**,
-//! re-measured after the last of the fixes below -- three of them moved it.
+//! the generated table refuses. **86 mnemonics, 83,410,560 words, 1.9% of the encoding space**,
+//! re-measured after the last of the fixes that moved it.
 //!
 //! What is left is one kind of thing: a *reserved field nobody constrained*. The exclusive and
 //! atomic family ignores the `Rs`/`Rt2` values the architecture fixes at `11111`, `crc32` does not
@@ -67,15 +67,21 @@
 //! than a convention about what an [`Operand::Other`] contained. Three review rounds on
 //! dbgscope#171 each found a caller that would have read the convention wrongly.
 //!
-//! # The exception, and where it stops
+//! # The two exceptions, and where they stop
 //!
-//! Advanced SIMD and scalar floating-point have one: **every encoding in those two that reaches a
-//! general-purpose register or the flags is decoded**, and the list is short enough to give in
+//! Both are in Advanced SIMD and scalar floating-point. **Every encoding in those two that reaches
+//! a general-purpose register or the flags is decoded**, and the list is short enough to give in
 //! full — the floating-point conversions in both directions, `fmov` between the register files
 //! including its upper-lane form, `umov`/`smov`/`ins`/`dup`, `fcmp`/`fccmp` and `fjcvtzs` for the
 //! flags, and the base-register writeback of a vector load or store. Everything left in those two
 //! spaces reaches vector registers only, so a caller following a value through a routine — which
 //! is following a general-purpose one — loses nothing to it.
+//!
+//! **And so are the copies from one vector register to another**, for a caller following bytes
+//! instead, as through the C runtime's `memcpy`: `mov`, which is an `orr` of a register with
+//! itself, `fmov` between two scalar ones, and `ins` and `dup` from a lane. Which elements each of
+//! those moves, and each structure load and store, is typed ([`Operand::Vector`]). The rest
+//! computes a vector register from others or rearranges their bytes, and comes back unread.
 //!
 //! **SVE and SME have no such exception, and that is a real gap rather than a claim.** `incb x0`
 //! increments a general-purpose register by the vector length and `whilelt p0.s,x3,x4` reads two,
@@ -104,16 +110,19 @@
 //! sections, of which the engine rendered 2,513,920 and the rest are pages a minidump does not
 //! carry — it takes 51 seconds and reports:
 //!
-//! * **11,875 unread, 0.501%** of what the engine could render: 11,501 Advanced SIMD, 216 SVE, 157
-//!   scalar floating-point, and one encoding no class allocates — a fixed-point conversion asking
-//!   for more fraction bits than a 32-bit destination has, which the engine renders and the
-//!   architecture does not define. Nothing the four general-purpose groups *do* allocate comes
+//! * **11,797 unread, 0.498%** of what the engine could render: 11,435 Advanced SIMD, 216 SVE, 133
+//!   scalar floating-point, and thirteen encodings no class allocates, which the engine renders and
+//!   the architecture does not define — a fixed-point conversion asking for more fraction bits than
+//!   a 32-bit destination has, and twelve structure loads and stores of a lane with bits set that
+//!   an element that wide does not use. Nothing the four general-purpose groups *do* allocate comes
 //!   back unread.
 //! * **0** instructions with [`crate::dbgeng::Flow::Unknown`], and **0** disagreements between
 //!   this decode and [`crate::dbgeng::DebugEngine::decode_range`]'s over 2,508,800 comparisons.
 //! * **0** wrong resolved addresses out of 94,166 — which is what pins `adrp`'s page truncation
 //!   and the fact that A64 measures a displacement from the instruction rather than from its end.
-//! * **48,116** operand spellings out of 2,896,755 that differ from the rendering, and **22**
+//! * **0** lanes and lists of vector registers out of 989 that are not the ones the rendering has in
+//!   the same place.
+//! * **48,116** operand spellings out of 2,896,810 that differ from the rendering, and **22**
 //!   registers the rendering names under a spelling this decode did not produce — one question
 //!   from both sides rather than two. No category of either is this decoder's: 48,094 are
 //!   `tbz`/`tbnz`, where `b5` clear names a `W` register and this engine names an `X` throughout;
@@ -229,7 +238,8 @@
 //! see [`post_index_amount`].
 
 use crate::dbgeng::{
-    Condition, Decoded, Effect, MemoryOperand, Operand, Privilege, RegisterOperand,
+    Condition, Decoded, Effect, Lanes, MemoryOperand, Operand, Privilege, RegisterOperand,
+    VectorOperand,
 };
 
 /// One instruction's decoded shape, built up by the arms below.
@@ -343,6 +353,13 @@ impl Out {
 
     fn other(mut self, text: String) -> Self {
         self.operands.push(Operand::Other(text));
+        self
+    }
+
+    /// A vector operand, for which the caller records what is read and written: a register is in
+    /// both lists where one lane of it is written, and its operand does not say which it is.
+    fn vector(mut self, operand: VectorOperand) -> Self {
+        self.operands.push(Operand::Vector(operand));
         self
     }
 
@@ -483,6 +500,20 @@ fn vreg_whole(number: u32) -> RegisterOperand {
         full: format!("v{number}"),
         width: 16,
     }
+}
+
+/// Elements of one vector register, each `element` bytes.
+fn elements(number: u32, element: u32, lanes: Lanes) -> VectorOperand {
+    VectorOperand {
+        registers: vec![vreg_whole(number)],
+        element,
+        lanes,
+    }
+}
+
+/// Every element of a register, or of its lower half where the encoding's `Q` is clear.
+fn arrangement(word: u32, element: u32) -> Lanes {
+    Lanes::All((8 << field(word, 30, 1)) / element)
 }
 
 /// What a four-bit condition field requires of the flags.
@@ -2435,37 +2466,34 @@ fn load_store_exclusive(word: u32) -> Out {
     }
 }
 
-/// How many bytes one register's share of a structure transfer moves.
+/// How wide an element of a structure transfer is, and which of each register it names.
 ///
-/// The whole-register forms move the register: eight bytes or sixteen, as `Q` says. A
-/// single-structure form moves one *element*, whose width the opcode's top two bits give directly
-/// except where they say `10`, which is a single-precision element unless `size`'s low bit makes
-/// it a double. The replicate forms take the width from `size` alone, an element of every lane
-/// being the same width as one.
-///
-/// Checked against the engine's own rendering of the amount it prints: `ld1 {v0.8b},[x1],#8`,
-/// `ld1 {v0.16b,v1.16b,v2.16b,v3.16b},[x1],#0x40`, `ld2 {v0.b,v1.b}[0],[x1],#2` and
-/// `st1 {v0.s}[0],[x1],#4`.
-fn structure_element(word: u32, single: bool, replicate: &str) -> i64 {
-    if !single {
-        return 8 << field(word, 30, 1);
+/// The whole-register and replicate forms take the width from `size` and name every element. A
+/// single-structure form takes it from the opcode's top two bits, except that where they say `10`
+/// it is a single-precision element unless `size`'s low bit makes it a double. Its lane is in
+/// `Q:S:size`, of which a wider element uses fewer bits, from the top. The bits it leaves have to
+/// be zero, and `None` is where they are not: the 26100 ARM64 kernel has twelve such words in its
+/// executable sections, among them the text `ad M`.
+fn structure_elements(word: u32, one_lane: bool) -> Option<(u32, Lanes)> {
+    let size = field(word, 10, 2);
+    if !one_lane {
+        let element = 1 << size;
+        return Some((element, arrangement(word, element)));
     }
-    if !replicate.is_empty() {
-        return 1 << field(word, 10, 2);
-    }
-    match field(word, 14, 2) {
-        0b00 => 1,
-        0b01 => 2,
-        _ => 4 << field(word, 10, 1),
-    }
+    let selected = field(word, 12, 1);
+    let scale = match (field(word, 14, 2), size, selected) {
+        (0b00, _, _) => 0,
+        (0b01, 0b00 | 0b10, _) => 1,
+        (0b10, 0b00, _) => 2,
+        (0b10, 0b01, 0) => 3,
+        _ => return None,
+    };
+    let index = field(word, 30, 1) << 3 | selected << 2 | size;
+    Some((1 << scale, Lanes::One(index >> scale)))
 }
 
-/// Advanced SIMD's structure loads and stores.
-///
-/// The register *list* is an operand kind [`Operand`] has no shape for -- `{v0.16b, v1.16b}` is
-/// neither a register nor a memory reference -- so it is named. What is decoded here is the part a
-/// caller following general-purpose values needs: the base register, and whether the addressing
-/// mode wrote it back.
+/// Advanced SIMD's structure loads and stores: the list of registers they fill or store and which
+/// elements of them, the base register, and whether the addressing mode wrote it back.
 fn vector_structures(word: u32) -> Out {
     let post_index = field(word, 23, 1) != 0;
     // **Without a post-index there is no `Rm`, and the field it would occupy is reserved.** An
@@ -2506,31 +2534,42 @@ fn vector_structures(word: u32) -> Out {
         (false, stem) => format!("st{stem}"),
     };
     let first = field(word, 0, 5);
-    let mut out = Out::new(&mnemonic).other(format!(
-        "{{{}}}",
-        (0..count)
-            .map(|step| format!("v{}", (first + step) % 32))
-            .collect::<Vec<_>>()
-            .join(", ")
-    ));
+    let one_lane = single && replicate.is_empty();
+    let Some((element, lanes)) = structure_elements(word, one_lane) else {
+        return Out::undecoded("unallocated");
+    };
+    let registers: Vec<_> = (0..count)
+        .map(|step| vreg_whole((first + step) % 32))
+        .collect();
+    let mut out = Out::new(&mnemonic).vector(VectorOperand {
+        registers: registers.clone(),
+        element,
+        lanes,
+    });
     // **A load that fills one lane reads the register it fills**, the other lanes surviving it —
     // the same fact that makes `ins` a read of its destination. The whole-register forms and the
     // replicate forms do not: those write every lane there is.
-    let merges = load && single && replicate.is_empty();
-    for step in 0..count {
-        let register = vreg_whole((first + step) % 32);
-        if merges || !load {
+    for register in registers {
+        if one_lane || !load {
             out = out.reads_only(register.clone());
         }
         if load {
             out = out.writes_only(register);
         }
     }
-    // **The width is encoded here and was already being computed**, for the post-index amount
-    // below: how many registers are named, times how wide each transfer is. Reporting it on the
-    // memory operand as well is what lets a caller bound the read or the write, which for this
-    // family is the one thing the register list does not tell them. Raised on dbgscope#171.
-    let transferred = (count as i64) * structure_element(word, single, replicate);
+    // **How much is transferred is for the memory operand to say**, that being what lets a caller
+    // bound the read or the write: every element the list names, except for a replicating load,
+    // which reads one for each register and writes it to every lane. Raised on dbgscope#171.
+    //
+    // It is the amount a post-index moves the base by, too, and was checked against the engine's
+    // own rendering of that: `ld1 {v0.8b},[x1],#8`,
+    // `ld1 {v0.16b,v1.16b,v2.16b,v3.16b},[x1],#0x40`, `ld2 {v0.b,v1.b}[0],[x1],#2` and
+    // `st1 {v0.s}[0],[x1],#4`.
+    let share = match lanes {
+        Lanes::All(lanes) if replicate.is_empty() => lanes * element,
+        _ => element,
+    };
+    let transferred = i64::from(count * share);
     let out = out.mem(MemoryOperand {
         size: Some(transferred as u32),
         base: Some(gpr(rn, true, true)),
@@ -3175,12 +3214,27 @@ fn data_processing_three_source(word: u32) -> Out {
 ///   this instruction and back to an integer one that did not;
 /// * a vector load or store's base-register writeback, which [`vector_structures`] handles.
 ///
-/// What is left writes vector registers and reads vector registers, and is named rather than
-/// shaped.
+/// A fifth stays within the vector file and is a copy, which a caller following a value has no
+/// reason to lose it at: `mov` between two registers, `fmov` between two scalar ones, and the
+/// forms of `ins` and `dup` that read a lane.
+///
+/// What is left computes a vector register from others, or rearranges them, and is named rather
+/// than shaped.
 fn simd_and_floating_point(word: u32) -> Out {
-    // The copy class, which is where `umov`, `smov`, `ins` and `dup` cross between the files.
-    if word & 0xbfe0_8400 == 0x0e00_0400 {
+    // The copy class and the scalar one beside it, which hold `umov`, `smov`, `ins` and `dup`.
+    if word & 0x9fe0_8400 == 0x0e00_0400 || word & 0xffe0_fc00 == 0x5e00_0400 {
         return vector_copy(word);
+    }
+    // `mov Vd.16b,Vn.16b` is `orr` of one register with itself, as the general-purpose `mov` is
+    // `orr` with the zero register. Of two different ones it computes, and is left with the rest.
+    if word & 0xbfe0_fc00 == 0x0ea0_1c00 && field(word, 16, 5) == field(word, 5, 5) {
+        let (rd, rn) = (field(word, 0, 5), field(word, 5, 5));
+        return Out::new("mov")
+            .vector(elements(rd, 1, arrangement(word, 1)))
+            .vector(elements(rn, 1, arrangement(word, 1)))
+            .writes_only(vreg_whole(rd))
+            .reads_only(vreg_whole(rn))
+            .effect(Effect::Move);
     }
     // The scalar floating-point classes all sit under `x0x11110`, and `op1` at bit 21 separates
     // the fixed-point conversions from everything else.
@@ -3197,6 +3251,15 @@ fn simd_and_floating_point(word: u32) -> Out {
         }
         if op3 & 0b000011 == 0b000001 {
             return float_conditional_compare(word);
+        }
+        // `fmov Dd,Dn`: the only one of the one-source forms that computes nothing.
+        if word & 0xff3f_fc00 == 0x1e20_4000
+            && let Some(bytes) = float_width(field(word, 22, 2))
+        {
+            return Out::new("fmov")
+                .out_reg(vreg(field(word, 0, 5), bytes))
+                .in_reg(vreg(field(word, 5, 5), bytes))
+                .effect(Effect::Move);
         }
         return Out::undecoded("floating-point");
     }
@@ -3236,22 +3299,20 @@ fn float_integer_conversion(word: u32) -> Out {
         if rmode != 0b01 || !wide || !matches!(opcode, 0b110 | 0b111) {
             return Out::undecoded("unallocated");
         }
-        // The lane is an operand kind [`Operand`] has no shape for, so it is named -- and the
-        // register behind that name is still reached, which is a separate question and the one
-        // the access lists answer. Writing `Vd.D[1]` leaves the low half standing, so that
-        // direction **reads** the register it writes, exactly as `ins` does. Raised on
-        // dbgscope#171, where both halves were missing.
+        // Writing `Vd.D[1]` leaves the low half standing, so that direction **reads** the register
+        // it writes, exactly as `ins` does. Raised on dbgscope#171.
+        let upper = |number: u32| elements(number, 8, Lanes::One(1));
         return match opcode {
             // Into a general-purpose register, which ends up holding exactly the lane: a copy.
             0b110 => Out::new("fmov")
                 .out_reg(gpr(rd, true, false))
-                .other(format!("v{rn}.d[1]"))
+                .vector(upper(rn))
                 .reads_only(vreg_whole(rn))
                 .effect(Effect::Move),
             // And out of one into half a vector register, which is **not** a copy: what the
             // destination holds afterwards is the source beside the low lane it kept.
             _ => Out::new("fmov")
-                .other(format!("v{rd}.d[1]"))
+                .vector(upper(rd))
                 .in_reg(gpr(rn, true, false))
                 .writes_only(vreg_whole(rd))
                 .reads_only(vreg_whole(rd)),
@@ -3385,42 +3446,57 @@ fn float_conditional_compare(word: u32) -> Out {
     .flags()
 }
 
-/// `dup`, `ins`, `smov` and `umov` -- the four ways a value crosses between a vector register's
-/// lanes and a general-purpose register.
-///
-/// The lane is an operand kind [`Operand`] has no shape for (`v17.d[1]` is a register *and* an
-/// index), so it is named; the general-purpose side is a register and is reported as one, which is
-/// the half that matters to a caller following a value.
+/// `dup`, `ins`, `smov` and `umov`, which copy between a lane of a vector register and a
+/// general-purpose register, or another lane.
 fn vector_copy(word: u32) -> Out {
     let q = field(word, 30, 1) != 0;
     let imm5 = field(word, 16, 5);
     // The lowest set bit of `imm5` picks the element width, and what is above it is the index.
-    let (element, index) = match imm5.trailing_zeros() {
-        0 => ('b', imm5 >> 1),
-        1 => ('h', imm5 >> 2),
-        2 => ('s', imm5 >> 3),
-        3 => ('d', imm5 >> 4),
-        _ => return Out::undecoded("unallocated"),
-    };
-    let (rd, rn) = (field(word, 0, 5), field(word, 5, 5));
-    let lane = |number: u32| format!("v{number}.{element}[{index}]");
-    match field(word, 11, 4) {
-        // `dup Vd.<T>,Vn.<Ts>[index]`: vector to vector, and here only for its mnemonic.
+    let scale = imm5.trailing_zeros();
+    if scale > 3 {
+        return Out::undecoded("unallocated");
+    }
+    let (element, index) = (1 << scale, imm5 >> (scale + 1));
+    let (rd, rn, imm4) = (field(word, 0, 5), field(word, 5, 5), field(word, 11, 4));
+    let lane = |number: u32| elements(number, element, Lanes::One(index));
+    let every = |number: u32| elements(number, element, arrangement(word, element));
+    if field(word, 28, 1) != 0 {
+        // `dup Dd,Vn.D[index]`: the lane by itself, with zeros above it.
+        return Out::new("dup")
+            .out_reg(vreg(rd, element))
+            .vector(lane(rn))
+            .reads_only(vreg_whole(rn))
+            .effect(Effect::Move);
+    }
+    if field(word, 29, 1) != 0 {
+        // `ins Vd.<Ts>[index],Vn.<Ts>[index2]`, the one form with two lanes to name.
+        return match q {
+            true => Out::new("ins")
+                .vector(lane(rd))
+                .vector(elements(rn, element, Lanes::One(imm4 >> scale)))
+                .writes_only(vreg_whole(rd))
+                .reads_only(vreg_whole(rd))
+                .reads_only(vreg_whole(rn)),
+            false => Out::undecoded("unallocated"),
+        };
+    }
+    match imm4 {
+        // `dup Vd.<T>,Vn.<Ts>[index]`: one lane read into every lane.
         0b0000 => Out::new("dup")
-            .other(format!("v{rd}"))
-            .other(lane(rn))
+            .vector(every(rd))
+            .vector(lane(rn))
             .writes_only(vreg_whole(rd))
             .reads_only(vreg_whole(rn)),
         // `dup Vd.<T>,Rn`: a general-purpose register read into every lane.
         0b0001 => Out::new("dup")
-            .other(format!("v{rd}"))
-            .in_reg(gpr(rn, element == 'd', false))
+            .vector(every(rd))
+            .in_reg(gpr(rn, element == 8, false))
             .writes_only(vreg_whole(rd)),
         // `ins Vd.<Ts>[index],Rn`: one lane written, the rest kept -- so the vector register is
         // read as well as written.
         0b0011 => Out::new("ins")
-            .other(lane(rd))
-            .in_reg(gpr(rn, element == 'd', false))
+            .vector(lane(rd))
+            .in_reg(gpr(rn, element == 8, false))
             .writes_only(vreg_whole(rd))
             .reads_only(vreg_whole(rd)),
         // **Both are copies out of a lane and neither was saying so.** `umov` zero-extends and
@@ -3429,12 +3505,12 @@ fn vector_copy(word: u32) -> Out {
         // the value means afterwards. Raised on dbgscope#171.
         0b0101 => Out::new("smov")
             .out_reg(gpr(rd, q, false))
-            .other(lane(rn))
+            .vector(lane(rn))
             .reads_only(vreg_whole(rn))
             .effect(Effect::MoveSigned),
         0b0111 => Out::new("umov")
-            .out_reg(gpr(rd, element == 'd', false))
-            .other(lane(rn))
+            .out_reg(gpr(rd, element == 8, false))
+            .vector(lane(rn))
             .reads_only(vreg_whole(rn))
             .effect(Effect::Move),
         _ => Out::undecoded("advanced-simd"),
@@ -3462,6 +3538,19 @@ mod tests {
 
     fn spellings(registers: &[RegisterOperand]) -> Vec<&str> {
         registers.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    /// The register and vector operands as the engine prints them, for holding to the rendering
+    /// quoted beside a word.
+    fn printed(one: &Decoded) -> Vec<String> {
+        one.operands
+            .iter()
+            .filter_map(|operand| match operand {
+                Operand::Register(register) => Some(register.to_string()),
+                Operand::Vector(vector) => Some(vector.to_string()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn register(name: &str, full: &str, width: u32) -> Operand {
@@ -4266,8 +4355,9 @@ mod tests {
         assert_eq!(shapes(0xd503_3fdf).mnemonic, "isb");
     }
 
-    /// The vector space is decoded exactly as far as the boundary with the rest of the machine:
-    /// what writes a general-purpose register or the flags is read, and the rest names itself.
+    /// The vector space is decoded as far as the boundary with the rest of the machine: what
+    /// writes a general-purpose register or the flags is read, and the rest names itself, but for
+    /// the copies `test_a_copy_between_vector_registers_is_read` has.
     #[test]
     fn test_the_vector_boundary_is_decoded_and_the_rest_names_itself() {
         // `1e260043  fmov w3,s2` -- a general-purpose register a value-tracking pass must see
@@ -4276,11 +4366,11 @@ mod tests {
         assert_eq!(from_float.mnemonic, "fmov");
         assert_eq!(spellings(&from_float.writes), ["x3"]);
         assert_eq!(spellings(&from_float.reads), ["s2"]);
-        // `4e183e28  umov x8,v17.d[1]` -- the lane is named, the register is not.
+        // `4e183e28  umov x8,v17.d[1]`.
         let extract = shapes(0x4e18_3e28);
         assert_eq!(extract.mnemonic, "umov");
         assert_eq!(spellings(&extract.writes), ["x8"]);
-        assert_eq!(extract.operands[1], Operand::Other("v17.d[1]".to_string()));
+        assert_eq!(spellings(&extract.reads), ["v17"]);
         // `4e081d10  ins v16.d[0],x8` -- the other direction, and an insert keeps the lanes it
         // does not write.
         let insert = shapes(0x4e08_1d10);
@@ -4618,6 +4708,133 @@ mod tests {
         // `4dcaefb2  ld3r {v18.2d,v19.2d,v20.2d},[fp], x10` -- three doublewords read, 48 bytes
         // written.
         assert_eq!(transferred(0x4dca_efb2), Some(24));
+    }
+
+    /// A lane or a register list says which bytes of each register the instruction moves, and
+    /// prints as the engine prints it. That is the half of these instructions the register lists
+    /// cannot say: `umov x8,v17.d[1]` reads `v17`, and only the upper eight bytes of it.
+    ///
+    /// Each spelling is the engine's own for the word beside it, less the braces round one register.
+    #[test]
+    fn test_a_vector_operand_says_which_elements_the_instruction_names() {
+        for (word, spelling, bytes) in [
+            // Every element, of whole registers and of their lower halves.
+            (0x4c40_2020_u32, "{v0.16b,v1.16b,v2.16b,v3.16b}", 0..16_u32),
+            (0x0c40_7020, "v0.8b", 0..8),
+            (0x0c40_7c20, "v0.1d", 0..8),
+            (0x0c00_883e, "{v30.2s,v31.2s}", 0..8),
+            // One element of each, at every width, and a list whose numbers wrap.
+            (0x0dff_0020, "{v0.b,v1.b}[0]", 0..1),
+            (0x4d20_7972, "{v18.h,v19.h,v20.h,v21.h}[7]", 14..16),
+            (0x0d60_603e, "{v30.h,v31.h,v0.h,v1.h}[0]", 0..2),
+            (0x0d00_9020, "v0.s[1]", 4..8),
+            (0x4d00_8420, "v0.d[1]", 8..16),
+            // A replicating load names what it writes, which is more than it reads.
+            (0x4d40_c110, "v16.16b", 0..16),
+            (0x4dca_efb2, "{v18.2d,v19.2d,v20.2d}", 0..16),
+            // And the copy class, beside a general-purpose register.
+            (0x4e18_3e28, "v17.d[1]", 8..16),
+            (0x0e0e_2ce6, "v7.h[3]", 6..8),
+            (0x0e1f_3c47, "v2.b[15]", 15..16),
+            (0x4e08_1d10, "v16.d[0]", 0..8),
+            (0x4e04_0c60, "v0.4s", 0..16),
+            (0x9eae_0047, "v2.d[1]", 8..16),
+            (0x9eaf_0047, "v7.d[1]", 8..16),
+        ] {
+            let one = shapes(word);
+            let named: Vec<_> = one
+                .operands
+                .iter()
+                .filter_map(|operand| match operand {
+                    Operand::Vector(vector) => Some((vector.to_string(), vector.bytes())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(named, [(spelling.to_string(), bytes)], "{word:#010x}");
+        }
+        // The bits a lane leaves have to be zero. The first two of these are in the 26100 ARM64
+        // kernel, one of them the text `ad M`, which the engine renders all the same, as
+        // `st4 {v1.h,v3.h,v5.h,v7.h}[4],[x3]`.
+        for word in [0x4d20_6461_u32, 0x4df1_afcc, 0x4df1_a8cc, 0x4df1_b4cc] {
+            assert_eq!(
+                shapes(word).operands,
+                [Operand::Undecoded("unallocated".to_string())],
+                "{word:#010x}"
+            );
+        }
+    }
+
+    /// What copies one vector register to another, whole or by a lane, is read. What computes one
+    /// is not, down to the `orr` that `mov` is an alias of.
+    ///
+    /// The effect says which of them leave the destination holding the source and nothing else. An
+    /// `ins` keeps the rest of its register and `dup` repeats the lane, unless it is the scalar
+    /// form, which is the lane by itself.
+    #[test]
+    fn test_a_copy_between_vector_registers_is_read() {
+        for (word, mnemonic, operands, effect, reads) in [
+            // `mov v7.16b,v2.16b`, and of the lower half.
+            (
+                0x4ea2_1c47_u32,
+                "mov",
+                ["v7.16b", "v2.16b"],
+                Effect::Move,
+                &["v2"][..],
+            ),
+            (
+                0x0ea2_1c47,
+                "mov",
+                ["v7.8b", "v2.8b"],
+                Effect::Move,
+                &["v2"],
+            ),
+            // `fmov d7,d2`, `fmov s7,s2` and `fmov h7,h2`.
+            (0x1e60_4047, "fmov", ["d7", "d2"], Effect::Move, &["d2"]),
+            (0x1e20_4047, "fmov", ["s7", "s2"], Effect::Move, &["s2"]),
+            (0x1ee0_4047, "fmov", ["h7", "h2"], Effect::Move, &["h2"]),
+            // `dup s7,v2.s[3]` and `dup v7.2d,v2.d[0]`.
+            (0x5e1c_0447, "dup", ["s7", "v2.s[3]"], Effect::Move, &["v2"]),
+            (
+                0x4e08_0447,
+                "dup",
+                ["v7.2d", "v2.d[0]"],
+                Effect::Other,
+                &["v2"],
+            ),
+            // `ins v0.s[1],v31.s[2]`, and between two lanes of one register, `ins v4.b[0],v4.b[2]`.
+            (
+                0x6e0c_47e0,
+                "ins",
+                ["v0.s[1]", "v31.s[2]"],
+                Effect::Other,
+                &["v0", "v31"],
+            ),
+            (
+                0x6e01_1484,
+                "ins",
+                ["v4.b[0]", "v4.b[2]"],
+                Effect::Other,
+                &["v4", "v4"],
+            ),
+        ] {
+            let one = shapes(word);
+            assert_eq!(one.mnemonic, mnemonic, "{word:#010x}");
+            assert_eq!(printed(&one), operands, "{word:#010x}");
+            assert_eq!(one.effect, effect, "{word:#010x}");
+            assert_eq!(spellings(&one.reads), reads, "{word:#010x}");
+            let written = operands[0].trim_start_matches(|letter: char| !letter.is_ascii_digit());
+            let written = format!("v{}", written.split('.').next().unwrap_or(written));
+            assert_eq!(spellings(&one.writes), [written], "{word:#010x}");
+        }
+        // `orr v7.16b,v2.16b,v3.16b`, `fabs d7,d2` and `ext8 v7.16b,v2.16b,v2.16b,#8`.
+        for (word, space) in [
+            (0x4ea3_1c47_u32, "advanced-simd"),
+            (0x1e60_c047, "floating-point"),
+            (0x6e02_4047, "advanced-simd"),
+        ] {
+            let unread = Operand::Undecoded(space.to_string());
+            assert_eq!(shapes(word).operands, [unread], "{word:#010x}");
+        }
     }
 
     /// The three positions that report no access width, pinned against the ones that do.
@@ -5299,8 +5516,8 @@ mod tests {
         let signed = shapes(0x0e0e_2ce6);
         assert_eq!(signed.mnemonic, "smov");
         assert_eq!(signed.effect, Effect::MoveSigned);
-        // The other two members of the class are not copies: `ins` fills one lane and leaves the
-        // rest, and `dup` broadcasts into every one.
+        // The other two members of the class leave more than the source in what they write: `ins`
+        // fills one lane and keeps the rest, and `dup` broadcasts into every one.
         assert_eq!(shapes(0x4e08_1d10).effect, Effect::Other);
         assert_eq!(shapes(0x4e04_0c60).effect, Effect::Other);
     }

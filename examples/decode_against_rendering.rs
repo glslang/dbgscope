@@ -42,7 +42,8 @@
 //! * **Mnemonics** differ wherever the debugger's preferred spelling is not the architecture's.
 //!
 //! What *should* be zero, on any target: an instruction with [`Flow::Unknown`], a resolved address
-//! that is not the one the engine printed, and a disagreement between the two decode paths.
+//! that is not the one the engine printed, a lane or a list of vector registers that is not the one
+//! it printed in the same place, and a disagreement between the two decode paths.
 //!
 //! **The two register categories are one question asked from both sides**, and neither is expected
 //! to be zero. A decoder and a debugger can name the same register differently — A64's `tbz` is the
@@ -160,6 +161,7 @@ struct Report {
     spellings: Counted,
     mnemonics: Counted,
     registers: Counted,
+    vectors: Counted,
     immediates: Counted,
     displacements: Counted,
     addresses: Counted,
@@ -250,9 +252,13 @@ impl Report {
             self.unknown_flow += 1;
         }
         for operand in &one.operands {
-            if let Operand::Register(register) = operand {
-                self.vocabulary.insert(register.name.clone());
-            }
+            let named = match operand {
+                Operand::Register(register) => std::slice::from_ref(register),
+                Operand::Vector(vector) => &vector.registers,
+                _ => &[],
+            };
+            self.vocabulary
+                .extend(named.iter().map(|register| register.name.clone()));
         }
 
         let sample = || format!("{}  {}", one.bytes, one.text);
@@ -321,7 +327,8 @@ impl Report {
                     .hit(format!("{} / {engine_mnemonic}", one.mnemonic), sample);
             }
 
-            for operand in &one.operands {
+            let in_place = printed_operands(text);
+            for (place, operand) in one.operands.iter().enumerate() {
                 match operand {
                     Operand::Other(name) => self.other.hit(name.clone(), sample),
                     Operand::Undecoded(space) => self.spaces.hit(space.clone(), sample),
@@ -336,6 +343,17 @@ impl Report {
                         if !printed.contains(&register.name) {
                             self.spellings
                                 .hit(format!("{}/{}", one.mnemonic, register.name), sample);
+                        }
+                    }
+                    Operand::Vector(vector) => {
+                        // The engine puts a list of one register in braces, and this does not.
+                        let bare = |operand: &str| operand.replace(['{', '}'], "");
+                        self.vectors.checked += 1;
+                        if in_place.get(place).map(|printed| bare(printed))
+                            != Some(bare(&vector.to_string()))
+                        {
+                            self.vectors
+                                .hit(format!("{} {vector}", one.mnemonic), sample);
                         }
                     }
                     Operand::Immediate(value) => {
@@ -380,6 +398,7 @@ impl Report {
                 .iter()
                 .flat_map(|operand| match operand {
                     Operand::Register(register) => vec![register],
+                    Operand::Vector(vector) => vector.registers.iter().collect(),
                     Operand::Memory(memory) => memory
                         .base
                         .iter()
@@ -409,7 +428,7 @@ impl Report {
             // And only where the decoder shaped the instruction, for the reason above.
             if shaped && !text.contains('!') {
                 self.counts.checked += 1;
-                let groups = operand_groups(text);
+                let groups = in_place.len();
                 if groups != one.operands.len() {
                     self.counts.hit(
                         format!("{} {}/{groups}", one.mnemonic, one.operands.len()),
@@ -448,6 +467,10 @@ impl Report {
         self.registers.print(
             "registers the rendering names that the decode did not see",
             15,
+        );
+        self.vectors.print(
+            "vector lanes and lists not where the rendering has them",
+            10,
         );
         self.addresses
             .print("resolved addresses not in the rendering", 10);
@@ -543,25 +566,25 @@ fn offer(out: &mut HashSet<u64>, value: u64, negative: bool) {
     }
 }
 
-/// How many operands a rendering printed, a bracketed or braced expression counting as one.
-fn operand_groups(text: &str) -> usize {
+/// The operands a rendering printed, a bracketed or braced expression being one.
+fn printed_operands(text: &str) -> Vec<&str> {
     let Some((_, rest)) = text.split_once(' ') else {
-        return 0;
+        return Vec::new();
     };
     // The engine's resolved `(address)` suffix is not an operand.
     let rest = rest.split(" (").next().unwrap_or(rest).trim();
     if rest.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let mut depth = 0i32;
-    let mut groups = 1;
-    for character in rest.chars() {
+    rest.split(|character| {
         match character {
             '[' | '{' => depth += 1,
             ']' | '}' => depth -= 1,
-            ',' if depth == 0 => groups += 1,
             _ => {}
         }
-    }
-    groups
+        character == ',' && depth == 0
+    })
+    .map(str::trim)
+    .collect()
 }
