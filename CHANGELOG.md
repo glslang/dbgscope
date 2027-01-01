@@ -18,6 +18,8 @@ All notable changes to this project are documented here. The format follows
   was `InvalidCommand`.
 - `OutputCallbacks` implements `IDebugOutputCallbacksWide` in place of `IDebugOutputCallbacks`, so it
   goes to `SetOutputCallbacksWide`.
+- `Scope::frame` gives a `DEBUG_STACK_FRAME_EX`. That was a `DEBUG_STACK_FRAME`, and has all its
+  fields. What is new is which frame it is where inlined functions share an address.
 - `Operand` gains `Vector`; an exhaustive match adds its arm. What was the text
   `Operand::Other("v17.d[1]")` or `Operand::Other("{v0, v1}")` is one now, and so is the register
   `dup` fills. Its `Display` gives the text, with the elements: `{v0.4s,v1.4s}`.
@@ -115,6 +117,17 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **Putting a scope back could leave another one.** A frame of an inlined function came back as the
+  innermost one at its address. The registers were set with every scope, also where they were the
+  thread's own, and from then on `r` said `Last set context:` before them. On x86 the frame's locals
+  could be read from the wrong place after that. `set_scope` sets the registers only where they are
+  not the thread's own now, and chooses the frame by its number first. So do `set_debugger_context`
+  and both guards.
+- **A replay was not put back where it was while another thread than its own was chosen.**
+  `ttd_excursion`, and a run that was cut short, went to the position of the chosen thread, which is
+  where that one goes on later. They go to that of the replay's own thread now. And they choose the
+  thread and the frame again that were chosen, by the thread's system id, since the engine can
+  number the threads anew on the way.
 - **Text that is not ASCII was lost on its way to the debugger and back.** A command went to the
   narrow `Execute` as UTF-8, which reads it in the system's code page, and what one printed came
   back in that code page and was dropped unless it happened to be UTF-8. It was dropped by the piece
