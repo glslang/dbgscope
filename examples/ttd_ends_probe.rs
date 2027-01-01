@@ -23,7 +23,7 @@
 //! for them.
 //!
 //! What `ttd_calls` says of `longjmp` and of fibers was measured the same day on C++ programs,
-//! which this does not have.
+//! which this does not have. So was what it does with a function that ends in a jump to another.
 
 use std::hint::black_box;
 use std::panic::catch_unwind;
