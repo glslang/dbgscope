@@ -9591,8 +9591,9 @@ impl DebugEngine {
     /// the model is asked whether there is a TTD session (`@$cursession.TTD`) instead, so an
     /// unreadable type is not taken for an answer in either direction.
     ///
-    /// **It is the chosen thread's.** Each thread of a recording has a position of its own, where it
-    /// goes on next, and the replay is where the thread is that the engine last stopped on.
+    /// **It is the chosen thread's.** Each thread of a recording has a position of its own: where it
+    /// goes on next or, when it runs no more, where it was last. The replay is where the thread is that
+    /// the engine last stopped on.
     pub fn ttd_position(&self) -> Result<Option<TtdPosition>, DbgEngError> {
         if !self.is_a_replay() {
             return Ok(None);
@@ -9713,7 +9714,7 @@ impl DebugEngine {
     /// Where the replay is, taken before a run that may be cut short — see [`ReplayMark`].
     ///
     /// **Where its own thread is, whichever is chosen.** With another one chosen, going back to that
-    /// one's position moved the replay on in time. Measured 2027-01-01 in a recording of four
+    /// one's position took the replay to another time. Measured 2027-01-01 in a recording of four
     /// threads: stopped at `2B1:0`, with another of them chosen, it was left at `32C:0`.
     ///
     /// **And no thread is chosen to read it.** [`Self::settle`] takes its mark when the engine has
