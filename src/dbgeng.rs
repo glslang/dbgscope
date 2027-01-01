@@ -1950,7 +1950,7 @@ enum ReplayMark {
         object: IModelObject,
         position: TtdPosition,
         /// The system id of the thread that is at `position`.
-        thread: Option<u32>,
+        thread: u32,
         chosen: Box<Chosen>,
     },
 }
@@ -9594,7 +9594,11 @@ impl DebugEngine {
     /// **It is the chosen thread's.** Each thread of a recording has a position of its own, where it
     /// goes on next, and the replay is where the thread is that the engine last stopped on.
     pub fn ttd_position(&self) -> Result<Option<TtdPosition>, DbgEngError> {
-        Ok(self.ttd_position_object()?.map(|(_, position)| position))
+        if !self.is_a_replay() {
+            return Ok(None);
+        }
+        let (_, position) = self.ttd_position_of("@$curthread")?;
+        Ok(Some(position))
     }
 
     /// Whether the target is a replay, which the model is asked when the engine will not say.
@@ -9605,70 +9609,84 @@ impl DebugEngine {
         }
     }
 
+    /// The system id of the thread that the replay is on, whichever is chosen.
+    fn replay_thread(&self) -> Result<u32, DbgEngError> {
+        let failed = |source| DbgEngError::Context {
+            operation: "finding the thread that the replay is on".into(),
+            source,
+        };
+        // `last_event` has none after a step, and the engine still has the thread.
+        let on = unsafe { self.system_objects()?.GetEventThread() }.map_err(failed)?;
+        let threads = self.session_threads()?;
+        let found = threads.into_iter().find(|(number, _)| *number == on);
+        found
+            .map(|(_, thread)| thread)
+            .ok_or_else(|| failed(windows::core::Error::from_hresult(E_UNEXPECTED)))
+    }
+
     /// Runs `body` with the thread chosen that the replay is on, in its innermost frame, and then
-    /// chooses again what was chosen before, which it returns as well.
+    /// chooses again what was chosen before.
     fn on_replay_thread<T>(
         &self,
         body: impl FnOnce(&Self) -> Result<T, DbgEngError>,
-    ) -> Result<(T, Chosen), DbgEngError> {
-        let chosen = Chosen {
-            thread: self.current_thread_system_id()?,
-            scope: self.scope()?,
-        };
+    ) -> Result<T, DbgEngError> {
+        let chosen = self.chosen()?;
         let run = || {
-            // `last_event` has none after a step, and the engine still has the thread.
-            let on = unsafe { self.system_objects()?.GetEventThread() };
-            let on = on.map_err(|source| DbgEngError::Context {
-                operation: "finding the thread that the replay is on".into(),
-                source,
-            })?;
             // Its innermost frame is chosen with it, also where the thread was chosen already.
-            self.set_current_thread_engine_id(on)?;
+            self.choose_thread(self.replay_thread()?)?;
             body(self)
         };
         let made = run();
         let back = self.choose(&chosen);
         let made = made?;
         back?;
-        Ok((made, chosen))
+        Ok(made)
+    }
+
+    fn chosen(&self) -> Result<Chosen, DbgEngError> {
+        Ok(Chosen {
+            thread: self.current_thread_system_id()?,
+            scope: self.scope()?,
+        })
     }
 
     fn choose(&self, chosen: &Chosen) -> Result<(), DbgEngError> {
-        let objects = self.system_objects()?;
-        let number = unsafe { objects.GetThreadIdBySystemId(chosen.thread) };
-        let number = number.map_err(|source| DbgEngError::Context {
-            operation: format!("finding thread {:#x} again", chosen.thread),
-            source,
-        })?;
-        self.set_current_thread_engine_id(number)?;
+        self.choose_thread(chosen.thread)?;
         self.set_scope(&chosen.scope)
     }
 
-    /// [`Self::ttd_position`] with the model object it was read from, which is what a travel back
-    /// needs — see [`ReplayMark`].
-    fn ttd_position_object(&self) -> Result<Option<(IModelObject, TtdPosition)>, DbgEngError> {
-        if !self.is_a_replay() {
-            return Ok(None);
-        }
+    fn choose_thread(&self, thread: u32) -> Result<(), DbgEngError> {
+        let number = unsafe { self.system_objects()?.GetThreadIdBySystemId(thread) };
+        let number = number.map_err(|source| DbgEngError::Context {
+            operation: format!("finding thread {thread:#x} again"),
+            source,
+        })?;
+        self.set_current_thread_engine_id(number)
+    }
+
+    /// The position of `thread`, an expression for one of the model's, with the model object it was
+    /// read from. That is what a travel back needs — see [`ReplayMark`].
+    fn ttd_position_of(&self, thread: &str) -> Result<(IModelObject, TtdPosition), DbgEngError> {
         let read = || -> windows::core::Result<(IModelObject, TtdPosition)> {
-            let object = self.evaluate_model("@$curthread.TTD.Position")?;
+            let object = self.evaluate_model(&format!("{thread}.TTD.Position"))?;
             let position = TtdPosition {
                 sequence: model_u64(&model_key(&object, "Sequence")?)?,
                 steps: model_u64(&model_key(&object, "Steps")?)?,
             };
             Ok((object, position))
         };
-        read().map(Some).map_err(|source| DbgEngError::Context {
+        read().map_err(|source| DbgEngError::Context {
             operation: "reading the TTD position".into(),
             source,
         })
     }
 
-    /// Evaluates a fixed data-model expression in the current context — the `dx` evaluator, as
-    /// an object rather than as text.
+    /// Evaluates a data-model expression in the current context — the `dx` evaluator, as an object
+    /// rather than as text.
     ///
-    /// Private, and given only literals written in this file: it is not a way for a caller's text
-    /// to reach the engine, which is [`Self::execute_command`]'s door and guarded there.
+    /// Private, and given only what this crate writes, with a number in it at most: it is not a way
+    /// for a caller's text to reach the engine, which is [`Self::execute_command`]'s door and
+    /// guarded there.
     fn evaluate_model(&self, expression: &str) -> windows::core::Result<IModelObject> {
         let access: IHostDataModelAccess = self.client.cast()?;
         let mut manager = None;
@@ -9697,24 +9715,26 @@ impl DebugEngine {
     /// **Where its own thread is, whichever is chosen.** With another one chosen, going back to that
     /// one's position moved the replay on in time. Measured 2027-01-01 in a recording of four
     /// threads: stopped at `2B1:0`, with another of them chosen, it was left at `32C:0`.
+    ///
+    /// **And no thread is chosen to read it.** [`Self::settle`] takes its mark when the engine has
+    /// been told to run. It refuses to choose one then (`0x8000FFFF`), and still answers all that is
+    /// read here as it did before.
     fn replay_mark(&self) -> ReplayMark {
         if !self.is_a_replay() {
             return ReplayMark::NotAReplay;
         }
-        let read = self.on_replay_thread(|engine| {
-            let at = engine.ttd_position_object()?;
-            let (object, position) = at.ok_or(DbgEngError::NotAReplay)?;
-            Ok((object, position, engine.current_thread_system_id().ok()))
-        });
-        match read {
-            Ok(((object, position, thread), chosen)) => ReplayMark::Read {
+        let read = || -> Result<ReplayMark, DbgEngError> {
+            let thread = self.replay_thread()?;
+            let (object, position) =
+                self.ttd_position_of(&format!("@$curprocess.Threads[{thread:#x}]"))?;
+            Ok(ReplayMark::Read {
                 object,
                 position,
                 thread,
-                chosen: Box::new(chosen),
-            },
-            Err(_) => ReplayMark::Unread,
-        }
+                chosen: Box::new(self.chosen()?),
+            })
+        };
+        read().unwrap_or(ReplayMark::Unread)
     }
 
     /// Puts a replay whose run was cut short back where the run started, and says where it ended
@@ -9746,9 +9766,9 @@ impl DebugEngine {
         };
         let sought = call_model_method(&object, "SeekTo");
         let now = self.ttd_position().ok().flatten();
-        let on = self.current_thread_system_id().ok();
         // The seek chose the thread it came to, in its innermost frame.
-        let back = sought.is_ok() && now == Some(position) && on == thread;
+        let on = self.current_thread_system_id().ok();
+        let back = sought.is_ok() && now == Some(position) && on == Some(thread);
         if back && self.choose(&chosen).is_ok() {
             Some(ReplayLanding::Rewound { to: position })
         } else {
