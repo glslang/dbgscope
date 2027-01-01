@@ -28,8 +28,13 @@
 //! * Both: of `deep`'s four calls, TTD found a return for the first and the last. For the others it
 //!   gives 0, and the method nothing.
 //!
-//! What `ttd_calls` says of `__vectorcall` and of C++'s pointers to member functions was measured
-//! the same day on C++ programs, which this does not have.
+//! And on 2027-01-01 (dbgeng 10.0.29617.1000 and TTD 1.11.610.0):
+//!
+//! * ARM64: the method gave 114 arguments and 22 return values, all right. TTD had 22 more arguments
+//!   wrong, and 62 right that the method does not give. `deep` was the same.
+//!
+//! What `ttd_calls` says of `__vectorcall`, of `...` and of C++'s pointers to member functions was
+//! measured on C++ programs, which this does not have.
 
 use std::hint::black_box;
 
