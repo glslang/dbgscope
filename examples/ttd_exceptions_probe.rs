@@ -305,6 +305,7 @@ fn main() {
 
     let mut found = Vec::new();
     let mut answers = Vec::new();
+    let mut stepped_to = 0;
     for (n, at) in listed.iter().enumerate() {
         e.ttd_seek(at.position).expect("seek to an exception");
         let on = e.current_thread_system_id().expect("its own id");
@@ -313,6 +314,21 @@ fn main() {
         assert_eq!(here.exception, Some(at.exception));
         assert_eq!(here.before, n.checked_sub(1).map(|n| listed[n]));
         assert_eq!(here.after, listed.get(n + 1).copied());
+        // After a step the engine has no last event, and it still has the thread that it stopped on.
+        // A step back is not always to where the step on was from.
+        for step in ["t", "t-"] {
+            e.execute_and_wait(step, WAIT_MS).expect("step on and back");
+        }
+        let back = e.ttd_position().expect("where it is") == Some(at.position);
+        if back && e.last_event().expect("the last event").is_none() {
+            let threads = e.session_threads().expect("list the threads");
+            e.set_current_thread_engine_id(threads[n % threads.len()].0)
+                .expect("choose one");
+            let again = e.ttd_exception(WAIT_MS).expect("ask after a step");
+            assert_eq!(all_but_thread(&again), all_but_thread(&here));
+            stepped_to += 1;
+        }
+
         if let Some(mut record) = here.record.clone() {
             assert_eq!(record.flags, at.exception.flags);
             record.flags &= !BY_A_PROGRAM;
@@ -320,6 +336,8 @@ fn main() {
         }
         answers.push((on, here));
     }
+    println!("{stepped_to} were stepped back to, and the answers were the same.");
+    assert!(stepped_to > 0);
     let set = e.instruction_set();
     let by_a_program = |at: &&TtdExceptionAt| at.exception.flags & BY_A_PROGRAM != 0;
     let flagged = listed.iter().filter(by_a_program).count();
