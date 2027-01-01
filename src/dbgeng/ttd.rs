@@ -41,9 +41,10 @@ use super::*;
 
 use windows::Win32::Foundation::E_BOUNDS;
 use windows::Win32::System::Diagnostics::Debug::Extensions::{
-    CallingConventionUnknown, IDataModelManager, IDebugHostModule2, IDebugHostSymbols,
-    IDebugHostType, IDebugHostType2, IIterableConcept, IModelIterator, IStringDisplayableConcept,
-    IntrinsicVoid, Location, ObjectError, ObjectIntrinsic, ObjectNoValue, ObjectSynthetic,
+    CallingConventionUnknown, IDataModelManager, IDebugHostContext, IDebugHostModule,
+    IDebugHostModule2, IDebugHostSymbols, IDebugHostType, IDebugHostType2, IIterableConcept,
+    IModelIterator, IStringDisplayableConcept, IntrinsicVoid, Location, ObjectError,
+    ObjectIntrinsic, ObjectNoValue, ObjectSynthetic, VarArgsNone,
 };
 use windows::Win32::System::Variant::{
     VARENUM, VARIANT, VT_BOOL, VT_BSTR, VT_I1, VT_I2, VT_R4, VT_R8, VT_UI1, VT_UI2, VT_VOID,
@@ -91,17 +92,19 @@ pub struct TtdCall {
     ///
     /// `None` for a structure and for anything else of over 8 bytes, such as an `i128` or some
     /// of C++'s pointers to member functions, and **for every argument that TTD may have taken
-    /// from the wrong place**. It finds each by counting on from the first, and measured on x64
-    /// and x86 that goes wrong
+    /// from the wrong place**. It finds each by counting on from the first, and measured on x64,
+    /// x86 and ARM64 that goes wrong
     ///
     /// * in a function that returns one of those, whose first place can hold the address to write
     ///   it to. TTD gave that address as the first argument, and the first as the second;
+    /// * in a `__vectorcall` function, for which it gave 0 or bytes from elsewhere;
     /// * after an argument that is one. A Rust `&str` takes two places and a `()` none, and on x86
     ///   what is over 8 bytes takes more than TTD steps over;
-    /// * in a `__vectorcall` function, for which it gave 0 or bytes from elsewhere.
+    /// * after a `float` or a `double` in an ARM64 function that takes a `...` as well, which has
+    ///   them where whole numbers go.
     ///
-    /// So no argument is given for the first and the last, nor any after such an argument, though
-    /// TTD has many of them right: which those are is not in the record.
+    /// So no argument is given for the first two, and none from such an argument on for the others,
+    /// though TTD has many of them right: which those are is not in the record.
     pub parameters: Vec<Option<u64>>,
     /// The operating system's id for the thread.
     pub thread_id: u32,
@@ -629,18 +632,46 @@ impl Declared {
     };
 }
 
+/// The module that has `address` in it.
+///
+/// A `Location` has a copy constructor in C++, so ARM64 code passes one by the address of a copy.
+/// The binding passes its two words in registers there, and the engine took the second of them,
+/// `address`, for where to write its answer. On x64 and x86 the binding's call is right.
+fn module_around(
+    symbols: &IDebugHostSymbols,
+    context: &IDebugHostContext,
+    address: u64,
+) -> windows::core::Result<IDebugHostModule> {
+    let at = Location {
+        HostDefined: 0,
+        Offset: address,
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        symbols.FindModuleByLocation(context, at)
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        type Find = unsafe extern "system" fn(
+            *mut std::ffi::c_void,
+            *mut std::ffi::c_void,
+            *const Location,
+            *mut *mut std::ffi::c_void,
+        ) -> HRESULT;
+        let find: Find = std::mem::transmute(symbols.vtable().FindModuleByLocation);
+        let mut module = std::ptr::null_mut();
+        find(symbols.as_raw(), context.as_raw(), &at, &mut module).ok()?;
+        Ok(IDebugHostModule::from_raw(module))
+    }
+}
+
 /// What the symbols at `address` declare. TTD finds a function's types the same way, by address
 /// and from the same debugger, so two functions at one address are the same one to both.
 fn declared_at(engine: &DebugEngine, address: u64) -> windows::core::Result<Declared> {
     let (_, host) = data_model(engine)?;
     let missing = || windows::core::Error::from_hresult(E_UNEXPECTED);
     let function = unsafe {
-        let symbols: IDebugHostSymbols = host.cast()?;
-        let at = Location {
-            HostDefined: 0,
-            Offset: address,
-        };
-        let module = symbols.FindModuleByLocation(&host.GetCurrentContext()?, at)?;
+        let module = module_around(&host.cast()?, &host.GetCurrentContext()?, address)?;
         let base = module.GetBaseLocation()?.Offset;
         let rva = address.checked_sub(base).ok_or_else(missing)?;
         let (mut symbol, mut past) = (None, 0);
@@ -652,27 +683,36 @@ fn declared_at(engine: &DebugEngine, address: u64) -> windows::core::Result<Decl
     let count = unsafe { function.GetFunctionParameterTypeCount() }?;
     // From here it is a function with types. One of them that does not answer is taken for the
     // worst it can be, so that nothing is asked for on a guess.
-    let askable = |of: &IDebugHostType| {
+    // A pointer and a structure have no carrier, and TTD answers for both.
+    let carrier = |of: &IDebugHostType| {
         let (mut kind, mut carrier) = (IntrinsicVoid, 0);
-        // A pointer and a structure have no carrier, and TTD answers for both.
-        unsafe { of.GetIntrinsicType(Some(&mut kind), Some(&mut carrier)) }.is_err()
-            || can_be_asked_for(VARENUM(carrier))
+        let read = unsafe { of.GetIntrinsicType(Some(&mut kind), Some(&mut carrier)) };
+        read.is_ok().then_some(VARENUM(carrier))
     };
+    let askable = |of: &IDebugHostType| carrier(of).is_none_or(can_be_asked_for);
     let short = |of: &IDebugHostType| unsafe { of.GetSize() }.is_ok_and(|size| size <= 8);
+    let more = function.cast::<IDebugHostType2>();
     // `this` is an argument to TTD and is not one of the function type's parameters.
-    let this = unsafe {
-        function
-            .cast::<IDebugHostType2>()
-            .and_then(|function| function.GetFunctionInstancePointerType())
-    };
-    let this = usize::from(this.is_ok());
+    let this = more
+        .as_ref()
+        .is_ok_and(|function| unsafe { function.GetFunctionInstancePointerType() }.is_ok());
+    let this = usize::from(this);
+    // With a `...` after them, ARM64 passes a `float` and a `double` in the registers for whole
+    // numbers, and TTD looks for them in their own.
+    let real_elsewhere = engine.instruction_set() == InstructionSet::Arm64
+        && !more.is_ok_and(|function| {
+            unsafe { function.GetFunctionVarArgsKind() }.is_ok_and(|kind| kind == VarArgsNone)
+        });
+    let real = |of: &IDebugHostType| matches!(carrier(of), Some(VT_R4 | VT_R8));
     let mut declared = Declared::NOTHING;
     for (index, place) in (0..count).zip(this..) {
         let argument = unsafe { function.GetFunctionParameterTypeAt(index) };
         if !argument.as_ref().is_ok_and(askable) {
             declared.unaskable = Some(this + count as usize);
         }
-        if !argument.as_ref().is_ok_and(short) {
+        if !argument.as_ref().is_ok_and(short)
+            || real_elsewhere && argument.as_ref().is_ok_and(real)
+        {
             declared.placed = declared.placed.min(place);
         }
     }
@@ -1726,6 +1766,74 @@ mod tests {
                 "{patterns:?}"
             );
         }
+    }
+
+    /// Functions for `test_what_a_functions_types_declare_is_read_from_its_symbols` to ask about.
+    #[cfg(not(miri))]
+    mod declaring {
+        use std::hint::black_box;
+
+        #[inline(never)]
+        pub fn numbers(a: i32, b: u64) -> i32 {
+            black_box((a, b)).0
+        }
+        #[inline(never)]
+        pub fn a_pair(a: i32, pair: (i64, i64), b: i32) -> (i64, i64) {
+            black_box((a, pair, b)).1
+        }
+        #[inline(never)]
+        pub fn a_wide_number(a: i32, wide: u128, b: i32) -> i32 {
+            black_box((a, wide, b)).0
+        }
+        /// Calls them, so that they are in the program.
+        pub fn all() {
+            black_box((numbers(1, 2), a_pair(1, (2, 3), 4), a_wide_number(1, 2, 3)));
+        }
+    }
+
+    /// On this test's own program, whose symbols have them. The first thing asked, which module has
+    /// the function, ended the process on ARM64.
+    #[test]
+    #[cfg(not(miri))]
+    fn test_what_a_functions_types_declare_is_read_from_its_symbols() {
+        let _debuggee = super::super::tests::one_debuggee();
+        declaring::all();
+        let program = std::env::current_exe().expect("no path to this program");
+        let beside = program.parent().and_then(|path| path.to_str()).unwrap();
+        let engine = DebugEngine::new();
+        engine.set_symbol_path(beside).expect("no symbol path");
+        engine
+            .launch_process(&format!("\"{}\" --list", program.display()))
+            .expect("launch failed");
+        let modules = engine.modules().expect("no modules");
+        let named = program.file_name().and_then(|name| name.to_str()).unwrap();
+        let module = modules
+            .iter()
+            .find(|module| module.image_name.ends_with(named))
+            .expect("the program is not among its own modules");
+        let of = |function: &str| {
+            let name = format!("{}!{}::declaring::{function}", module.name, module_path!());
+            let at = engine.symbol_offset(&name).expect("no such symbol");
+            declared_at(&engine, at).expect("no types")
+        };
+        assert_eq!(of("numbers"), Declared::NOTHING);
+        assert_eq!(
+            of("a_pair"),
+            Declared {
+                unaskable: None,
+                placed: 1,
+                returns_long: true,
+            }
+        );
+        assert_eq!(
+            of("a_wide_number"),
+            Declared {
+                unaskable: Some(3),
+                placed: 1,
+                returns_long: false,
+            }
+        );
+        engine.end_session().expect("test process cleanup failed");
     }
 
     #[test]
