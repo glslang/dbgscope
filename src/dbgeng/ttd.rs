@@ -1687,7 +1687,7 @@ impl DebugEngine {
     /// ARM64.
     pub fn ttd_exception(&self, timeout_ms: u32) -> Result<TtdExceptionHere, DbgEngError> {
         self.require_replay()?;
-        let (here, _) = self.on_replay_thread(|engine| {
+        self.on_replay_thread(|engine| {
             let position = engine.require_replay()?;
             let listing = engine.ttd_events(usize::MAX, timeout_ms)?;
             let (before, exception, after) = exceptions_around(&listing.records, position);
@@ -1704,8 +1704,7 @@ impl DebugEngine {
                 after,
                 cut_short: listing.cut_short,
             })
-        })?;
-        Ok(here)
+        })
     }
 
     /// The record of `listed`, which the replay is at, with its thread chosen.

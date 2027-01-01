@@ -7,6 +7,8 @@
 //! to record. Given the recording, it moves to each exception and compares what the method says of
 //! it with what the handler kept, and then it runs to them. It fails if the two differ, if the
 //! method finds no record where the handler was given one, or if it finds one where there is none.
+//! It also fails if the replay does not come back from an excursion or from a run that is cut
+//! short, or if another thread or frame is chosen after one.
 //!
 //! ```text
 //! cargo build --example ttd_exceptions_probe [--target i686-pc-windows-msvc]
@@ -395,19 +397,23 @@ fn main() {
 
     // On the way back from the end the engine meets the threads in another order, and numbers them
     // so. An excursion has it number them anew, and leaves the one chosen that was.
-    let mut numbered_anew = 0;
-    for turn in 0..4 {
+    let run_back = |turn: usize| {
         e.ttd_seek(start).expect("seek to the start");
         e.ttd_seek(end).expect("seek to the end");
         // Past the last exception, which is there twice, to where the other threads are as well.
         for _ in 0..3 {
             e.execute_and_wait("g-", WAIT_MS).expect("run back");
         }
-        let to = e.ttd_position().expect("where it is").expect("a position");
+        let at = e.ttd_position().expect("where it is").expect("a position");
         let threads = e.session_threads().expect("list the threads");
         e.set_current_thread_engine_id(threads[turn].0)
             .expect("choose one");
         said(".frame 1");
+        (at, threads)
+    };
+    let mut numbered_anew = 0;
+    for turn in 0..4 {
+        let (to, threads) = run_back(turn);
         let before = chosen();
         let (_, landing) = e
             .ttd_excursion(|e| e.ttd_seek(start))
@@ -415,6 +421,29 @@ fn main() {
         assert_eq!(landing, ReplayLanding::Rewound { to });
         assert_eq!(chosen(), before);
         numbered_anew += usize::from(e.session_threads().ok() != Some(threads));
+
+        // So does a run that is cut short. In the second of these the engine has been told to run
+        // before it is asked where the replay is.
+        let cut_short: [&dyn Fn() -> Option<ReplayLanding>; 3] = [
+            &|| e.execute_and_wait("g", 0).expect("run on").replay,
+            &|| {
+                said("g");
+                e.settle(0).expect("run on").expect("a run").replay
+            },
+            &|| e.run_to_address(1, 0).expect("run on").replay,
+        ];
+        for run in cut_short {
+            // On a busy machine one can stop by itself first, and then it says nothing of this.
+            let (to, before, landing) = (0..100)
+                .find_map(|_| {
+                    let (to, _) = run_back(turn);
+                    let before = chosen();
+                    run().map(|landing| (to, before, landing))
+                })
+                .expect("none was cut short");
+            assert_eq!(landing, ReplayLanding::Rewound { to });
+            assert_eq!(chosen(), before);
+        }
     }
     println!("{numbered_anew} of 4 excursions had the threads numbered anew.");
     assert!(numbered_anew > 0);
