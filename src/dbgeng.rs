@@ -18649,7 +18649,7 @@ mod tests {
     /// The program that the test below runs.
     #[test]
     #[cfg(not(miri))]
-    fn a_program_that_calls_from_an_inlined_function() {
+    fn test_a_program_that_calls_from_an_inlined_function() {
         assert_eq!(inlined::around(0), 6);
     }
 
@@ -18657,13 +18657,13 @@ mod tests {
     /// choose a frame by its address chooses one for all of them.
     #[test]
     #[cfg(not(miri))]
-    fn a_scope_of_any_frame_comes_back_and_leaves_the_registers_as_they_were() {
+    fn test_a_scope_of_any_frame_comes_back_and_leaves_the_registers_as_they_were() {
         let _debuggee = one_debuggee();
         let program = std::env::current_exe().expect("no path to this program");
         let beside = program.parent().and_then(|path| path.to_str()).unwrap();
         let e = DebugEngine::new();
         e.set_symbol_path(beside).expect("no symbol path");
-        let run = "a_program_that_calls_from_an_inlined_function";
+        let run = "test_a_program_that_calls_from_an_inlined_function";
         let run = format!("{}::{run}", module_path!().split_once("::").unwrap().1);
         e.launch_process(&format!("\"{}\" --exact {run}", program.display()))
             .expect("launch failed");
