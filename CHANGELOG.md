@@ -13,7 +13,9 @@ All notable changes to this project are documented here. The format follows
 - `BreakpointCallback` now requires `Send + Sync`. Callback state shared with its owner should use
   `Arc<Mutex<_>>` or atomics instead of `Rc<RefCell<_>>` / `Rc<Cell<_>>`.
 - `DbgEngError` gains `NotAReplay`, `InvalidTtdQuery` and `TtdSeekMissed` for the typed TTD
-  queries; an exhaustive match adds their arms.
+  queries, and `InvalidExpression`; an exhaustive match adds their arms.
+- `evaluate_masm_bounded` refuses an expression with more text after it as `InvalidExpression`. That
+  was `InvalidCommand`.
 - `Operand` gains `Vector`; an exhaustive match adds its arm. What was the text
   `Operand::Other("v17.d[1]")` or `Operand::Other("{v0, v1}")` is one now, and so is the register
   `dup` fills. Its `Display` gives the text, with the elements: `{v0.4s,v1.4s}`.
@@ -107,6 +109,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `evaluate_masm_bounded` said that an expression with more text after it, such as `1 2`, was an
+  invalid command string with a NUL in it. It says which text is left over.
 - An A64 structure load or store of one lane comes back unread where bits are set that an element
   that wide does not use. Those have to be zero, and a word with one set is no instruction, but it
   was decoded as one of some lane. A 26100 ARM64 kernel has twelve in its code sections, among them
