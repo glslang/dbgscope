@@ -1047,14 +1047,25 @@ fn back(position: TtdPosition, steps: u64) -> TtdPosition {
     }
 }
 
-/// Whether an x86 or x64 instruction is a return, by its bytes with the first one lowest: `ret` or
-/// `ret n`, and either with a `repz` or a `bnd` before it.
-fn is_return(bytes: u64) -> bool {
-    let opcode = match bytes as u8 {
-        0xf2 | 0xf3 => (bytes >> 8) as u8,
-        first => first,
-    };
-    matches!(opcode, 0xc2 | 0xc3)
+/// An x86 or x64 instruction of `size` bytes from after its prefixes on, by its bytes with the first
+/// one lowest. Before that is its REX prefix, or 0 where it has none.
+fn past_prefixes(mut bytes: u64, mut size: u64) -> (u8, [u8; 8]) {
+    let mut rex = 0;
+    // One byte is no prefix: on x86, those of a REX prefix are instructions of their own.
+    while size > 1 {
+        match bytes as u8 {
+            prefix @ 0x40..=0x4f => rex = prefix,
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf2 | 0xf3 => {}
+            _ => break,
+        }
+        (bytes, size) = (bytes >> 8, size - 1);
+    }
+    (rex, bytes.to_le_bytes())
+}
+
+/// Whether an x86 or x64 instruction is a return to what called, `ret` or `ret n`.
+fn is_return(bytes: u64, size: u64) -> bool {
+    matches!(past_prefixes(bytes, size).1[0], 0xc2 | 0xc3)
 }
 
 /// What an instruction does with the stack pointer.
@@ -1074,29 +1085,21 @@ enum StackUse {
 
 /// That of an x86 or x64 instruction of `size` bytes, for what a function starts with.
 fn stack_use(bytes: u64, size: u64) -> StackUse {
-    if is_return(bytes) {
-        return StackUse::Takes;
-    }
-    let bytes = bytes.to_le_bytes();
-    let (prefix, bytes) = match &bytes[..size.min(8) as usize] {
-        // On x64. On x86 it is an instruction of its own, with nothing after it.
-        [prefix @ 0x40..=0x4f, rest @ ..] => (*prefix, rest),
-        all => (0, all),
-    };
+    let (rex, bytes) = past_prefixes(bytes, size);
     let moves = |by: i64| StackUse::Moves(by as u64);
-    match *bytes {
+    match bytes {
         [0x50..=0x57 | 0x68 | 0x6a | 0x9c | 0xc8 | 0xe8, ..] => StackUse::Puts,
         // The second byte says which of several it is: 2 is a `call` and 6 is a `push`.
         [0xff, which, ..] if matches!(which >> 3 & 7, 2 | 6) => StackUse::Puts,
-        [0x58..=0x5f, ..] => StackUse::Takes,
+        [0x58..=0x5f | 0xc2 | 0xc3, ..] => StackUse::Takes,
         // In what comes next, one bit of the prefix makes a register r12 that is the stack pointer
         // without it.
-        [0x29 | 0x81 | 0x83 | 0x89, ..] if prefix & 1 != 0 => StackUse::Other,
-        [0x2b | 0x8b | 0x8d, ..] if prefix & 4 != 0 => StackUse::Other,
-        [0x83, 0xec, by] => moves(i64::from(by as i8)),
-        [0x83, 0xc4, by] => moves(-i64::from(by as i8)),
-        [0x81, 0xec, a, b, c, d] => moves(i64::from(i32::from_le_bytes([a, b, c, d]))),
-        [0x81, 0xc4, a, b, c, d] => moves(-i64::from(i32::from_le_bytes([a, b, c, d]))),
+        [0x29 | 0x81 | 0x83 | 0x89, ..] if rex & 1 != 0 => StackUse::Other,
+        [0x2b | 0x8b | 0x8d, ..] if rex & 4 != 0 => StackUse::Other,
+        [0x83, 0xec, by, ..] => moves(i64::from(by as i8)),
+        [0x83, 0xc4, by, ..] => moves(-i64::from(by as i8)),
+        [0x81, 0xec, a, b, c, d, ..] => moves(i64::from(i32::from_le_bytes([a, b, c, d]))),
+        [0x81, 0xc4, a, b, c, d, ..] => moves(-i64::from(i32::from_le_bytes([a, b, c, d]))),
         // `and` with a number, `xchg` and `leave`; and `sub`, `mov` and `lea` with a register.
         [0x81 | 0x83, 0xe4, ..] | [0x94 | 0xc9, ..] => StackUse::Sets,
         [0x29 | 0x89, which, ..] if which & 0xc7 == 0xc4 => StackUse::Sets,
@@ -1201,7 +1204,7 @@ where
         let arrival = (self.accesses)(EVERYWHERE, back(end, 1)..end, "re")?;
         let returned = arrival
             .iter()
-            .any(|step| step.kind == TtdAccessKind::Execute && is_return(step.value));
+            .any(|step| step.kind == TtdAccessKind::Execute && is_return(step.value, step.size));
         let read = arrival.iter().find(|step| step.kind == TtdAccessKind::Read);
         let Some(slot) = read.filter(|_| returned).map(|read| read.address) else {
             return Ok(vec![true; calls.len()]);
@@ -2539,13 +2542,38 @@ mod tests {
 
     #[test]
     fn test_a_return_is_told_by_its_bytes() {
-        // `ret`, `ret 8`, `repz ret`, `bnd ret` and `bnd ret 8`, each with what follows it or not.
-        for bytes in [0xc3, 0x90_90c3, 0x08c2, 0xc3f3, 0xc3f2, 0x0008_c2f2] {
-            assert!(is_return(bytes), "{bytes:#x}");
-        }
-        // `jmp rax`, `iretq`, a far return, `call`, and `repz movsb`, which has a 0xc3 after it.
-        for bytes in [0xe0ff, 0xcf48, 0xcb, 0xc3_0000_00e8, 0xc3_a4f3, 0] {
-            assert!(!is_return(bytes), "{bytes:#x}");
+        let returns: [&[u8]; 8] = [
+            // `ret` and `ret 8`, and with what can come before them: `repz`, `bnd`, `rex.W`, a
+            // segment, and two of these.
+            &[0xc3],
+            &[0xc2, 0x08, 0x00],
+            &[0xf3, 0xc3],
+            &[0xf2, 0xc3],
+            &[0xf2, 0xc2, 0x08, 0x00],
+            &[0x48, 0xc3],
+            &[0x2e, 0xc3],
+            &[0xf2, 0x48, 0xc3],
+        ];
+        let others: [&[u8]; 8] = [
+            // `jmp rax` with a prefix and without, `iretq`, a far return, a `call`, `repz movsb`,
+            // `dec eax` of a 32-bit program, and `mov bl, 0C3h`.
+            &[0xff, 0xe0],
+            &[0x48, 0xff, 0xe0],
+            &[0x48, 0xcf],
+            &[0xcb],
+            &[0xe8, 0x00, 0x10, 0x00, 0x00],
+            &[0xf3, 0xa4],
+            &[0x48],
+            &[0xb3, 0xc3],
+        ];
+        for (instructions, are) in [(returns, true), (others, false)] {
+            for bytes in instructions {
+                // A `ret` comes next each time.
+                let mut read = [0xc3; 8];
+                read[..bytes.len()].copy_from_slice(bytes);
+                let is = is_return(u64::from_le_bytes(read), bytes.len() as u64);
+                assert_eq!(is, are, "{bytes:02x?}");
+            }
         }
     }
 
@@ -2553,7 +2581,7 @@ mod tests {
     fn test_what_an_instruction_does_with_the_stack_pointer() {
         use StackUse::*;
         let up = |by: u64| Moves(by.wrapping_neg());
-        let cases: [(&[u8], StackUse); 42] = [
+        let cases: [(&[u8], StackUse); 46] = [
             // `push rbx`, `push r12`, `push ebp`, `push 5`, `push 1000h`, `pushfq`, `enter 10h, 0`,
             // a `push` and a `call` of what is in memory, and two other calls.
             (&[0x40, 0x53], Puts),
@@ -2567,11 +2595,16 @@ mod tests {
             (&[0xff, 0x15, 0x00, 0x10, 0x00, 0x00], Puts),
             (&[0x41, 0xff, 0xd2], Puts),
             (&[0xe8, 0x00, 0x10, 0x00, 0x00], Puts),
-            // `pop rbx`, `pop r12`, `ret`, `ret 8`.
+            // `push fs:[0]`, and a `call` after `bnd` and after `notrack`.
+            (&[0x64, 0xff, 0x35, 0x00, 0x00, 0x00, 0x00], Puts),
+            (&[0xf2, 0xe8, 0x00, 0x10, 0x00, 0x00], Puts),
+            (&[0x3e, 0xff, 0xd0], Puts),
+            // `pop rbx`, `pop r12`, `ret`, `ret 8`, and a `ret` with a prefix.
             (&[0x5b], Takes),
             (&[0x41, 0x5c], Takes),
             (&[0xc3], Takes),
             (&[0xc2, 0x08, 0x00], Takes),
+            (&[0x48, 0xc3], Takes),
             // `sub rsp, 28h`, `sub esp, 28h`, `sub rsp, 1234h`, and `add rsp, -80h`, which is the
             // shorter way to make room for that much.
             (&[0x48, 0x83, 0xec, 0x28], Moves(0x28)),
@@ -2828,7 +2861,8 @@ mod tests {
                 self.step(0x6200, 1, 0x51);
             }
             self.access(TtdAccessKind::Read, slot, self.pointer(), place);
-            self.step(0x6300, 1, 0xc3);
+            // `repz ret`, or `rex.W ret`.
+            self.step(0x6300, 2, if self.x86 { 0xc3f3 } else { 0xc348 });
             self.stack = own + self.pointer();
             for call in calls {
                 self.truth[call].returned = Some(self.at);
