@@ -1014,9 +1014,9 @@ fn found_nothing(object: &IModelObject, field: &str) -> windows::core::Result<bo
 /// Every address, for a query of what an instruction did wherever that was.
 const EVERYWHERE: std::ops::Range<u64> = 0..u64::MAX;
 
-/// How many steps around a call's start are looked at. Before it is the call instruction, which is
-/// the last one before unless the call went by way of a jump, as through an import thunk or the
-/// check of a guarded call. From it on is the first that tells where the stack pointer is.
+/// How many steps before a call's start its call instruction is looked for. That is the last one
+/// before, unless the call went by way of a jump, as through an import thunk or the check of a
+/// guarded call.
 const NEAR: u64 = 32;
 
 /// A run of the function that Windows takes a thread out of calls with.
@@ -1047,65 +1047,26 @@ fn back(position: TtdPosition, steps: u64) -> TtdPosition {
     }
 }
 
-/// An x86 or x64 instruction of `size` bytes from after its prefixes on, by its bytes with the first
-/// one lowest. Before that is its REX prefix, or 0 where it has none.
-fn past_prefixes(mut bytes: u64, mut size: u64) -> (u8, [u8; 8]) {
-    let mut rex = 0;
+/// Whether an x86 or x64 instruction of `size` bytes, the first of them lowest, is a return to what
+/// called: `ret` or `ret n`.
+fn is_return(mut bytes: u64, mut size: u64) -> bool {
     // One byte is no prefix: on x86, those of a REX prefix are instructions of their own.
     while size > 1 {
         match bytes as u8 {
-            prefix @ 0x40..=0x4f => rex = prefix,
-            0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf2 | 0xf3 => {}
+            0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x64..=0x67 | 0xf2 | 0xf3 => {}
             _ => break,
         }
         (bytes, size) = (bytes >> 8, size - 1);
     }
-    (rex, bytes.to_le_bytes())
+    matches!(bytes as u8, 0xc2 | 0xc3)
 }
 
-/// Whether an x86 or x64 instruction is a return to what called, `ret` or `ret n`.
-fn is_return(bytes: u64, size: u64) -> bool {
-    matches!(past_prefixes(bytes, size).1[0], 0xc2 | 0xc3)
-}
-
-/// What an instruction does with the stack pointer.
-#[derive(Debug, PartialEq, Eq)]
-enum StackUse {
-    /// It writes right below it, as a `push` or a `call` does.
-    Puts,
-    /// It reads where it is, as a `pop` or a return does.
-    Takes,
-    /// It moves it down by this, or up by what this is short of 2 to the 64th.
-    Moves(u64),
-    /// It sets it to something that the instruction does not say.
-    Sets,
-    /// None of these.
-    Other,
-}
-
-/// That of an x86 or x64 instruction of `size` bytes, for what a function starts with.
-fn stack_use(bytes: u64, size: u64) -> StackUse {
-    let (rex, bytes) = past_prefixes(bytes, size);
-    let moves = |by: i64| StackUse::Moves(by as u64);
-    match bytes {
-        [0x50..=0x57 | 0x68 | 0x6a | 0x9c | 0xc8 | 0xe8, ..] => StackUse::Puts,
-        // The second byte says which of several it is: 2 is a `call` and 6 is a `push`.
-        [0xff, which, ..] if matches!(which >> 3 & 7, 2 | 6) => StackUse::Puts,
-        [0x58..=0x5f | 0xc2 | 0xc3, ..] => StackUse::Takes,
-        // In what comes next, one bit of the prefix makes a register r12 that is the stack pointer
-        // without it.
-        [0x29 | 0x81 | 0x83 | 0x89, ..] if rex & 1 != 0 => StackUse::Other,
-        [0x2b | 0x8b | 0x8d, ..] if rex & 4 != 0 => StackUse::Other,
-        [0x83, 0xec, by, ..] => moves(i64::from(by as i8)),
-        [0x83, 0xc4, by, ..] => moves(-i64::from(by as i8)),
-        [0x81, 0xec, a, b, c, d, ..] => moves(i64::from(i32::from_le_bytes([a, b, c, d]))),
-        [0x81, 0xc4, a, b, c, d, ..] => moves(-i64::from(i32::from_le_bytes([a, b, c, d]))),
-        // `and` with a number, `xchg` and `leave`; and `sub`, `mov` and `lea` with a register.
-        [0x81 | 0x83, 0xe4, ..] | [0x94 | 0xc9, ..] => StackUse::Sets,
-        [0x29 | 0x89, which, ..] if which & 0xc7 == 0xc4 => StackUse::Sets,
-        [0x2b | 0x8b | 0x8d, which, ..] if which >> 3 & 7 == 4 => StackUse::Sets,
-        _ => StackUse::Other,
-    }
+/// Whether `access` is a call instruction putting down where to return to, for a call that returns
+/// to `place`. That is where the instruction ends, and it has up to 15 bytes.
+fn puts_return_address(access: &TtdMemoryAccess, place: u64) -> bool {
+    access.kind == TtdAccessKind::Write
+        && access.value == place
+        && (1..=15).contains(&place.wrapping_sub(access.instruction))
 }
 
 /// Finds the calls that TTD has ending where they did not.
@@ -1118,9 +1079,9 @@ fn stack_use(bytes: u64, size: u64) -> StackUse {
 /// instruction after the call.
 ///
 /// Only the ends in doubt are looked at: that of a call during which the unwinder ran, and the one
-/// that two calls of one function share. **A call returned there if the return went by the call's own
-/// return address**: if that is where it read the address from, and no later call had put one there.
-/// Where that cannot be told, the call keeps the end.
+/// that two calls of one function share. **A call returned there if the return went by the call's
+/// own return address**: if that is where it read the address from, and no later call had put one
+/// there. Where that cannot be told, the call keeps the end.
 ///
 /// The last call instruction to run before a call starts need not be its own. A function can end in
 /// a jump to another, and may have called from the same place by then.
@@ -1210,11 +1171,10 @@ where
             return Ok(vec![true; calls.len()]);
         };
         let put = self.last_write(slot, calls, end)?;
-        // A call instruction ends at the address that it puts there. Where something else put it, the
-        // function moved its return address, and whose that is cannot be told.
-        let place = calls[0].return_address;
+        // Where no call instruction put it there, the function moved its return address, and whose
+        // that is cannot be told.
         if let Some(put) = &put
-            && !(1..=15).contains(&place.wrapping_sub(put.instruction))
+            && !puts_return_address(put, calls[0].return_address)
         {
             return Ok(none);
         }
@@ -1267,38 +1227,26 @@ where
         Ok(None)
     }
 
-    /// Where `call`'s return address was, by the first of its instructions that tells. Measured on
-    /// 4,846 calls of what Microsoft's compiler and GCC made: in 4,769 that was where the call
-    /// instruction had put it, and in the others none of them told.
+    /// Where `call`'s return address is: the last place where a call instruction put it, of those
+    /// that nothing has touched since. A call from there that returned has read its own. Held
+    /// against the stack pointer at the start of 7,813 calls, in programs of Microsoft's compiler
+    /// and of GCC: it was the same for 7,625, and the others were `None`.
+    ///
+    /// `None` where that was too long before, or in the sequence before. So it is for a function
+    /// that another jumped to late. The stack pointer at the start would tell there too, but that
+    /// takes a seek, and with one the session loses the event it stopped at and the frame that was
+    /// chosen.
     fn slot(&mut self, call: &TtdCall) -> Result<Option<u64>, E> {
-        let to = TtdPosition {
-            steps: call.start.steps.saturating_add(NEAR),
-            ..call.start
-        };
-        let first = (self.accesses)(EVERYWHERE, call.start..to, "rwe")?;
-        let mut down = 0u64;
-        for run in first.iter().filter(|it| it.kind == TtdAccessKind::Execute) {
-            let at = |kind| {
-                first
-                    .iter()
-                    .find(|it| it.kind == kind && it.start == run.start)
-            };
-            let found = match stack_use(run.value, run.size) {
-                StackUse::Puts => {
-                    at(TtdAccessKind::Write).map(|put| put.address.wrapping_add(put.size))
-                }
-                StackUse::Takes => at(TtdAccessKind::Read).map(|taken| taken.address),
-                StackUse::Moves(by) => {
-                    down = down.wrapping_add(by);
-                    continue;
-                }
-                // As the 32-bit `main` of GCC does, to align it.
-                StackUse::Sets => None,
-                StackUse::Other => continue,
-            };
-            return Ok(found.map(|found| found.wrapping_add(down)));
+        let from = back(call.start, NEAR);
+        if from == call.start {
+            return Ok(None);
         }
-        Ok(None)
+        let before = (self.accesses)(EVERYWHERE, from..call.start, "rw")?;
+        let mut touched = HashSet::new();
+        let put = before.iter().rev().find(|access| {
+            touched.insert(access.address) && puts_return_address(access, call.return_address)
+        });
+        Ok(put.map(|put| put.address))
     }
 }
 
@@ -1405,15 +1353,15 @@ impl DebugEngine {
     /// `examples/ttd_ends_probe.rs` is the record.
     ///
     /// * **It takes time where a program throws a lot**: a query for each call that was still there
-    ///   afterwards, and about three for each that was not. One took 6 to 40 ms. `timeout_ms` covers
-    ///   those. Where it runs out, the listing ends before the first call that was still to be looked
-    ///   at.
-    /// * **A call that was left in another way can keep the end TTD gave it**, such as by a switch of
-    ///   fibers, or on x86 by a `longjmp` with no handler on its way. It loses that only where the
-    ///   call that did return there is listed as well, and is of the same function.
-    /// * **So can one where the recording does not show whose return that was**: at the first step of
-    ///   a sequence, by a return address that was moved, or where the first steps of a function do
-    ///   not tell where its own is.
+    ///   afterwards, and about three for each that was not. One took 6 to 40 ms. `timeout_ms`
+    ///   covers those. Where it runs out, the listing ends before the first call that was still to
+    ///   be looked at.
+    /// * **A call that was left in another way can keep the end TTD gave it**, such as by a switch
+    ///   of fibers, or on x86 by a `longjmp` with no handler on its way. It loses that only where
+    ///   the call that did return there is listed as well, and is of the same function.
+    /// * **So can one where it is not clear whose return that was**: at the first step of a
+    ///   sequence, by a return address that was moved, or where another function was called, and
+    ///   jumped to this one more than 32 steps later.
     /// * On ARM64, each call has the end that TTD gives it.
     ///
     /// **Listing a call of a 32-bit program can end this process**, when the function takes long
@@ -2578,90 +2526,25 @@ mod tests {
     }
 
     #[test]
-    fn test_what_an_instruction_does_with_the_stack_pointer() {
-        use StackUse::*;
-        let up = |by: u64| Moves(by.wrapping_neg());
-        let cases: [(&[u8], StackUse); 46] = [
-            // `push rbx`, `push r12`, `push ebp`, `push 5`, `push 1000h`, `pushfq`, `enter 10h, 0`,
-            // a `push` and a `call` of what is in memory, and two other calls.
-            (&[0x40, 0x53], Puts),
-            (&[0x41, 0x54], Puts),
-            (&[0x55], Puts),
-            (&[0x6a, 0x05], Puts),
-            (&[0x68, 0x00, 0x10, 0x00, 0x00], Puts),
-            (&[0x9c], Puts),
-            (&[0xc8, 0x10, 0x00, 0x00], Puts),
-            (&[0xff, 0x74, 0x24, 0x08], Puts),
-            (&[0xff, 0x15, 0x00, 0x10, 0x00, 0x00], Puts),
-            (&[0x41, 0xff, 0xd2], Puts),
-            (&[0xe8, 0x00, 0x10, 0x00, 0x00], Puts),
-            // `push fs:[0]`, and a `call` after `bnd` and after `notrack`.
-            (&[0x64, 0xff, 0x35, 0x00, 0x00, 0x00, 0x00], Puts),
-            (&[0xf2, 0xe8, 0x00, 0x10, 0x00, 0x00], Puts),
-            (&[0x3e, 0xff, 0xd0], Puts),
-            // `pop rbx`, `pop r12`, `ret`, `ret 8`, and a `ret` with a prefix.
-            (&[0x5b], Takes),
-            (&[0x41, 0x5c], Takes),
-            (&[0xc3], Takes),
-            (&[0xc2, 0x08, 0x00], Takes),
-            (&[0x48, 0xc3], Takes),
-            // `sub rsp, 28h`, `sub esp, 28h`, `sub rsp, 1234h`, and `add rsp, -80h`, which is the
-            // shorter way to make room for that much.
-            (&[0x48, 0x83, 0xec, 0x28], Moves(0x28)),
-            (&[0x83, 0xec, 0x28], Moves(0x28)),
-            (&[0x48, 0x81, 0xec, 0x34, 0x12, 0x00, 0x00], Moves(0x1234)),
-            (&[0x48, 0x83, 0xc4, 0x80], Moves(0x80)),
-            // `add rsp, 28h` and `add rsp, 1234h`.
-            (&[0x48, 0x83, 0xc4, 0x28], up(0x28)),
-            (&[0x48, 0x81, 0xc4, 0x34, 0x12, 0x00, 0x00], up(0x1234)),
-            // `and esp, -10h`, `and rsp, -20h`, `and rsp, -1000h`, `xchg eax, esp` and `leave`.
-            (&[0x83, 0xe4, 0xf0], Sets),
-            (&[0x48, 0x83, 0xe4, 0xe0], Sets),
-            (&[0x48, 0x81, 0xe4, 0x00, 0xf0, 0xff, 0xff], Sets),
-            (&[0x94], Sets),
-            (&[0xc9], Sets),
-            // `mov rsp, rcx` in both its forms, `sub rsp, rax` likewise, and `lea rsp, [rsp-8]`.
-            (&[0x48, 0x8b, 0xe1], Sets),
-            (&[0x48, 0x89, 0xcc], Sets),
-            (&[0x48, 0x2b, 0xe0], Sets),
-            (&[0x48, 0x29, 0xc4], Sets),
-            (&[0x48, 0x8d, 0x64, 0x24, 0xf8], Sets),
-            // The same of r12: `sub r12, 28h`, `mov r12, rcx` in both its forms, and a `lea`.
-            (&[0x49, 0x83, 0xec, 0x28], Other),
-            (&[0x4c, 0x8b, 0xe1], Other),
-            (&[0x49, 0x89, 0xcc], Other),
-            (&[0x4c, 0x8d, 0x64, 0x24, 0x08], Other),
-            // What only reads it: `mov rax, rsp`, `mov [rsp+8], rsp`, and `lea ecx, [esp+4]`.
-            (&[0x48, 0x8b, 0xc4], Other),
-            (&[0x48, 0x89, 0x64, 0x24, 0x08], Other),
-            (&[0x8d, 0x4c, 0x24, 0x04], Other),
-            // `inc eax` of a 32-bit program, `mov [rsp+8], rbx`, `cmp esp, 28h`, and a jump to what
-            // is in memory.
-            (&[0x40], Other),
-            (&[0x48, 0x89, 0x5c, 0x24, 0x08], Other),
-            (&[0x83, 0xfc, 0x28], Other),
-            (&[0xff, 0x25, 0x00, 0x10, 0x00, 0x00], Other),
-        ];
-        for (bytes, does) in cases {
-            // A `push` comes next each time.
-            let mut read = [0x53; 8];
-            read[..bytes.len()].copy_from_slice(bytes);
-            let did = stack_use(u64::from_le_bytes(read), bytes.len() as u64);
-            assert_eq!(did, does, "{bytes:02x?}");
+    fn test_a_call_instruction_is_told_by_where_it_ends() {
+        use TtdAccessKind::{Read, Write};
+        // The shortest has 2 bytes, and no instruction has more than 15.
+        for (kind, before, value, puts) in [
+            (Write, 2, 0x2000, true),
+            (Write, 5, 0x2000, true),
+            (Write, 15, 0x2000, true),
+            (Write, 16, 0x2000, false),
+            (Write, 0, 0x2000, false),
+            (Write, 5, 0x2001, false),
+            (Read, 5, 0x2000, false),
+        ] {
+            let mut thread = Thread::new(1, false);
+            thread.access(kind, 0x9000, 8, value);
+            thread.step(0x2000 - before, 2, 0xd0ff);
+            let access = thread.accesses.iter().find(|it| it.address == 0x9000);
+            let access = access.unwrap();
+            assert_eq!(puts_return_address(access, 0x2000), puts, "{access:?}");
         }
-    }
-
-    /// What a made-up function starts with.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Starts {
-        /// A `push`, after a register was saved above the return address.
-        Push,
-        /// A `push`, after room was made on the stack.
-        Room,
-        /// A `push`, after the stack pointer was set. This does not tell where that was.
-        Aligned,
-        /// It does without the stack for too long to tell where that is.
-        Late,
     }
 
     /// A made-up call that has not returned.
@@ -2693,7 +2576,6 @@ mod tests {
         accesses: Vec<TtdMemoryAccess>,
         /// How many steps a call takes from its instruction to the function, or [`AWAY`].
         way: u64,
-        start: Starts,
     }
 
     /// Where an exception's handler is called from, where that calls the function which calls the
@@ -2723,7 +2605,6 @@ mod tests {
                 unwinds: Vec::new(),
                 accesses: Vec::new(),
                 way: 0,
-                start: Starts::Push,
             };
             thread.call(0x1000, 0x1800);
             thread
@@ -2772,13 +2653,6 @@ mod tests {
             self.at.steps = 0;
         }
 
-        /// Runs a `push` of something with the stack pointer at `stack`.
-        fn push(&mut self, stack: u64) {
-            let below = stack - self.pointer();
-            self.access(TtdAccessKind::Write, below, self.pointer(), 0x7777);
-            self.step(0x6600, 1, 0x53);
-        }
-
         /// Starts a function, which has its return address at `slot`.
         fn starts(&mut self, function: u64, place: u64, slot: u64) -> usize {
             self.calls.push(TtdCall {
@@ -2798,38 +2672,24 @@ mod tests {
                 returned: None,
                 given_up: false,
             });
-            match self.start {
-                Starts::Push => {
-                    let above = slot + self.pointer();
-                    self.access(TtdAccessKind::Write, above, self.pointer(), 0x7777);
-                    self.step(0x6605, 5, 0x0008_245c_8948);
-                    self.push(slot);
-                }
-                Starts::Room => {
-                    self.step(0x6610, 3, 0x0018_ec83);
-                    self.push(slot - 0x18);
-                }
-                Starts::Aligned => {
-                    self.step(0x6620, 3, 0x00f0_e483);
-                    self.push(slot - 8);
-                }
-                Starts::Late => {
-                    (0..NEAR).for_each(|_| self.step(0x6620, 2, 0xd08b));
-                    self.push(slot);
-                }
-            }
             self.calls.len() - 1
         }
 
-        /// Calls `function`, to return to `place`.
+        /// Calls `function` with something on the stack, to return to `place`.
         fn call(&mut self, place: u64, function: u64) -> usize {
+            self.access(TtdAccessKind::Write, self.stack, self.pointer(), 0x7777);
+            self.step(place - 8, 3, 0x89);
             let slot = self.stack - self.pointer();
             self.access(TtdAccessKind::Write, slot, self.pointer(), place);
             self.step(place - 5, 5, 0xe8);
             if self.way == AWAY {
                 self.next_sequence();
             } else {
-                (0..self.way).for_each(|_| self.step(0x6500, 3, 0x89));
+                for _ in 0..self.way {
+                    // A thunk reads where to go.
+                    self.access(TtdAccessKind::Read, 0x6800, self.pointer(), function);
+                    self.step(0x6500, 6, 0x25ff);
+                }
             }
             let call = self.starts(function, place, slot);
             let calls = vec![call];
@@ -2889,13 +2749,14 @@ mod tests {
             self.live[stay].slot + self.pointer()
         }
 
-        /// Calls the unwinder, to leave all but the first `stay` calls.
+        /// Calls the unwinder, to leave all but the first `stay` calls. As it does, it takes longer
+        /// than is looked back from a call.
         fn unwinds(&mut self, stay: usize) {
             let frame = self.frame(stay);
             let call = self.call(UNWIND, 0x7a00);
             let start = self.calls[call].start;
             self.unwinds.push(Unwind { start, frame });
-            self.work(2);
+            self.work(NEAR);
         }
 
         /// Raises an exception that is caught with the first `stay` calls left.
@@ -3017,34 +2878,19 @@ mod tests {
             thread.raises(1, 0x2000);
             assert_eq!(thread.ended(&[left]), (vec![false], 2));
 
-            // The same, where how it starts does not tell where its return address is.
-            let mut thread = Thread::new(1, x86);
-            thread.start = Starts::Late;
-            let left = thread.call(0x2000, 0x3000);
-            thread.raises(1, 0x2000);
-            assert_eq!(thread.ended(&[left]).0, [false]);
-
-            // One did that starts in a way that does not tell where its return address is.
-            for start in [Starts::Aligned, Starts::Late] {
+            // The one that caught it did, which had been called from there too. The way to each is
+            // as short as can be, or as long as is looked back.
+            for way in [0, NEAR - 1] {
                 let mut thread = Thread::new(1, x86);
-                let left = thread.call(0x2000, 0x3100);
-                thread.raises(1, ELSEWHERE);
-                thread.start = start;
-                let next = thread.call(0x2000, 0x3000);
+                thread.way = way;
+                let first = thread.call(0x2000, 0x3000);
+                let left = thread.call(0x2000, 0x3000);
+                thread.raises(2, ELSEWHERE);
                 thread.returns();
-                assert_eq!(thread.ended(&[left, next]).0, [false, true]);
+                assert_eq!(thread.ended(&[first, left]).0, [true, false], "{way}");
+                // The same, and the one that returned is not listed.
+                assert_eq!(thread.ended(&[left]).0, [false], "{way}");
             }
-
-            // The one that caught it did, which had been called from there too.
-            let mut thread = Thread::new(1, x86);
-            let first = thread.call(0x2000, 0x3000);
-            let left = thread.call(0x2000, 0x3000);
-            thread.raises(2, ELSEWHERE);
-            thread.returns();
-            assert_eq!(thread.ended(&[first, left]).0, [true, false]);
-
-            // The same, and the one that returned is not listed.
-            assert_eq!(thread.ended(&[left]).0, [false]);
 
             // Each is of a function that another jumped to, the first from a call further down.
             let mut thread = Thread::new(1, x86);
@@ -3079,8 +2925,9 @@ mod tests {
             let ended = [&[true][..], &[false; 9]].concat();
             assert_eq!(thread.ended(&calls), (ended, 15));
 
-            // The call instruction is far back from where the function starts.
-            for way in [NEAR + 8, AWAY] {
+            // The call instruction is further back from where the function starts than is looked.
+            // It is the next call that shows it, or that nothing returned.
+            for way in [NEAR, AWAY] {
                 let mut thread = Thread::new(1, x86);
                 thread.way = way;
                 let left = thread.call(0x2000, 0x3000);
@@ -3088,6 +2935,12 @@ mod tests {
                 let next = thread.call(0x2000, 0x3100);
                 thread.returns();
                 assert_eq!(thread.ended(&[left, next]).0, [false, true]);
+
+                let mut thread = Thread::new(1, x86);
+                thread.way = way;
+                let left = thread.call(0x2000, 0x3000);
+                thread.raises(1, 0x2000);
+                assert_eq!(thread.ended(&[left]).0, [false]);
             }
 
             // It was left without the unwinder, and the next call shows that.
@@ -3111,12 +2964,39 @@ mod tests {
             assert_eq!(thread.calls[first].end, thread.calls[second].end);
             assert_eq!(thread.ended(&[first, second]), (vec![true; 2], 0));
 
-            // It jumps to itself, so that both calls are of one function.
-            let mut thread = Thread::new(1, x86);
-            let first = thread.call(0x2000, 0x3000);
-            let second = thread.jump(0x3000);
-            thread.returns();
-            assert_eq!(thread.ended(&[first, second]).0, [true; 2]);
+            // It jumps to itself, so that both calls are of one function. It may have noted where
+            // it is to return to, as what logs its caller does.
+            for notes in [false, true] {
+                let mut thread = Thread::new(1, x86);
+                let first = thread.call(0x2000, 0x3000);
+                if notes {
+                    let (slot, local) = (thread.live[1].slot, thread.stack + 0x10);
+                    thread.access(TtdAccessKind::Read, slot, thread.pointer(), 0x2000);
+                    thread.step(0x6600, 5, 0x8b);
+                    thread.access(TtdAccessKind::Write, local, thread.pointer(), 0x2000);
+                    thread.step(0x6605, 5, 0x89);
+                }
+                let second = thread.jump(0x3000);
+                thread.returns();
+                assert_eq!(thread.ended(&[first, second]).0, [true; 2], "{notes}");
+            }
+
+            // It jumps long after it was called, and right after a call from the same place that
+            // came back, or that was left without the unwinder and written over.
+            for left in [false, true] {
+                let mut thread = Thread::new(1, x86);
+                thread.call(0x2000, 0x3000);
+                thread.work(NEAR);
+                thread.call(0x2000, 0x3100);
+                if left {
+                    thread.goes_on(2, ELSEWHERE);
+                } else {
+                    thread.returns();
+                }
+                let calls = [thread.jump(0x3000), thread.jump(0x3000)];
+                thread.returns();
+                assert_eq!(thread.ended(&calls).0, [true; 2], "{left}");
+            }
 
             // One was raised and caught further down. It is one query for each.
             let mut thread = Thread::new(1, x86);
@@ -3194,8 +3074,8 @@ mod tests {
             let (checked, _) = check(listed, &[&thread, &other], usize::MAX);
             assert!(checked.unwrap()[0].end.is_some());
 
-            // It moved its return address, after it had caught what another call from the same place
-            // was left by. That it was not the other one's is not seen.
+            // It moved its return address, after it had caught what another call from the same
+            // place was left by. That it was not the other one's is not seen.
             let mut thread = Thread::new(1, x86);
             let first = thread.call(0x2000, 0x3000);
             let left = thread.call(0x2000, 0x3000);
@@ -3204,15 +3084,16 @@ mod tests {
             assert_eq!(thread.ended(&[first, left]).0, [true; 2]);
 
             // One was raised and caught further down, and where the return address was cannot be
-            // told.
-            for start in [Starts::Aligned, Starts::Late] {
+            // told. Then it is not seen either that another call from there was left by it.
+            for way in [NEAR, AWAY] {
                 let mut thread = Thread::new(1, x86);
-                thread.start = start;
+                thread.way = way;
                 let call = thread.call(0x2000, 0x3000);
-                thread.call(0x2100, 0x3200);
+                let left = thread.call(0x2000, 0x3200);
                 thread.raises(2, ELSEWHERE);
                 thread.returns();
-                assert_eq!(thread.ended(&[call]).0, [true]);
+                assert_eq!(thread.ended(&[call]).0, [true], "{way}");
+                assert_eq!(thread.ended(&[left]).0, [true], "{way}");
             }
 
             // What came before an end at the first step of a sequence is not known.
@@ -3303,9 +3184,7 @@ mod tests {
                 let live = thread.live.len();
                 let place = 0x2000 + 0x100 * pick(3) as u64;
                 let on = [place, ELSEWHERE][pick(2)];
-                thread.way = [0, 2, 12, AWAY][pick(4)];
-                let starts = [Starts::Push, Starts::Room, Starts::Aligned, Starts::Late];
-                thread.start = starts[pick(if told { 2 } else { 4 })];
+                thread.way = [0, 2, 12, AWAY][pick(if told { 3 } else { 4 })];
                 match pick(12) {
                     0..=3 if live < 7 => {
                         thread.call(place, 0x3000 + 0x100 * pick(2) as u64);
@@ -3322,7 +3201,13 @@ mod tests {
                         thread.raises_and_stays(1 + pick(stay - 1), stay, on);
                     }
                     9 if live > 1 => {
-                        thread.jump(0x3000 + 0x800 * pick(2) as u64);
+                        // From a function that was called long before, or just now.
+                        if told && live < 7 {
+                            thread.call(place, 0x3200);
+                        }
+                        if !told || live < 7 {
+                            thread.jump(0x3000 + 0x800 * pick(2) as u64);
+                        }
                     }
                     10 if live > 1 && !told => thread.returns_by(thread.stack + 8),
                     _ => {
