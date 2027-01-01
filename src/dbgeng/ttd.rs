@@ -958,15 +958,16 @@ impl DebugEngine {
     /// Runs a listing query under a bound: `query` produces the collection, the walk keeps the
     /// first `limit` records and counts the rest.
     ///
-    /// **Bounded twice, because the two halves are different calls.** The walk checks the clock
-    /// and the host's request before each item — the move `read_memory_bounded` makes between
-    /// chunks, and certain to work because it is this crate's own loop. A single item can still be
-    /// slow: the first `GetNext` is where the model runs the query, which on a long recording is
-    /// most of the cost. So the same watchdog the bounded commands arm `SetInterrupt`s the engine
-    /// at the deadline as well. **Whether that interrupt reaches a data-model query in progress is
-    /// unmeasured**, so a query that blocks in one call may outlive its bound by that call; the
-    /// listing then says it was cut short, from the watchdog's own flag, rather than claiming a
-    /// bound it did not keep.
+    /// **Bounded by the walk alone**, which checks the clock and the host's request before each
+    /// item, the move `read_memory_bounded` makes between chunks. So a query outlives its bound by
+    /// the call it is in when that runs out. The longest is the first `GetNext`, which is where the
+    /// model runs the query.
+    ///
+    /// **No break is let through to TTD**, because none was seen to stop it and one can end the
+    /// process. Measured 2027-01-01 on TTD 1.11.617.0: a search for memory accesses took 2.0 s to
+    /// its first item with breaks from 30 ms on, and 2.0 s with none, and a longer one 5.1 s and
+    /// 5.6 s. And where TTD looks for the functions a pattern names, a break became an exception
+    /// that nothing caught.
     fn ttd_listing<T>(
         &self,
         what: &'static str,
@@ -977,15 +978,9 @@ impl DebugEngine {
     ) -> Result<TtdListing<T>, DbgEngError> {
         self.require_replay()?;
         let operation = self.begin_operation();
-        self.drain_an_unowned_break(Some(operation.id));
+        let _held = self.hold_breaks();
         let bound = Duration::from_millis(u64::from(timeout_ms));
         let started = Instant::now();
-        let watchdog = (timeout_ms > 0).then(|| {
-            let handle = self.interrupt_handle();
-            Watchdog::arm(bound, move || {
-                let _ = handle.break_in_only();
-            })
-        });
         let mut past_deadline = false;
         let (records, total, walked) = match query(self).and_then(|c| iterator_of(&c)) {
             Ok(iterator) => collect_listing(
@@ -999,30 +994,22 @@ impl DebugEngine {
             ),
             Err(error) => (Vec::new(), 0, Err(error)),
         };
-        let by_watchdog = watchdog.is_some_and(Watchdog::disarm);
-        let cut_short = operation.cut_short_by(by_watchdog || past_deadline, timeout_ms);
-        if by_watchdog {
-            // The watchdog's break may still be pending if no engine call consumed it.
-            let _ = self.interrupted();
-        }
-        match (walked, cut_short) {
-            // Finished: the count is exact whatever raced the end of it.
-            (Ok(Walked::Exhausted), _) => Ok(TtdListing {
+        let cut_short = operation.cut_short_by(past_deadline, timeout_ms);
+        match walked {
+            // The count is exact, whatever raced the end of it.
+            Ok(Walked::Exhausted) => Ok(TtdListing {
                 records,
                 total,
                 complete: true,
                 cut_short: None,
             }),
-            (Ok(Walked::Stopped), cut_short) | (Err(_), cut_short @ Some(_)) => Ok(TtdListing {
+            Ok(Walked::Stopped) => Ok(TtdListing {
                 records,
                 total,
                 complete: false,
-                // `Stopped` is only ever the clock or a request, so this is never `None` — but a
-                // request taken between the walk's look and `cut_short_by`'s is still reported as
-                // one rather than invented.
-                cut_short: cut_short.or(Some(Interruption::OnRequest)),
+                cut_short,
             }),
-            (Err(source), None) => Err(DbgEngError::Context {
+            Err(source) => Err(DbgEngError::Context {
                 operation: what.into(),
                 source,
             }),

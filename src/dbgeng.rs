@@ -595,6 +595,9 @@ impl InterruptHandle {
     /// [`DebugEngine::ttd_step_back`] does so first. Measured on two recordings, and the read on a
     /// dump as well.
     ///
+    /// **While TTD answers a query it is not issued**, only filed, and the query stops before the
+    /// next record it reads: see [`DebugEngine::hold_breaks`].
+    ///
     /// **Both halves happen under one lock, and that is the fix rather than a detail**
     /// (dbgscope#135 half A). The old shape stored an engine-wide flag and then called
     /// `SetInterrupt`, with each operation clearing the flag as it opened; a request lodged
@@ -610,12 +613,7 @@ impl InterruptHandle {
         // Delivered before it is recorded, which the lock makes safe and which the old ordering
         // could not afford: nothing can observe the interim state, so a `SetInterrupt` that fails
         // records nothing rather than leaving an operation to report a break that was never sent.
-        unsafe { self.control.SetInterrupt(DEBUG_INTERRUPT_ACTIVE) }.map_err(|source| {
-            DbgEngError::Context {
-                operation: "requesting a debugger interrupt".into(),
-                source,
-            }
-        })?;
+        self.issue(&scope)?;
         match against {
             Some(operation) => {
                 scope.record(operation);
@@ -634,7 +632,17 @@ impl InterruptHandle {
     /// it was. A watchdog that records nothing leaves one signal per origin, so
     /// [`WaitOutcome::Deadline`] and [`WaitOutcome::OnRequest`] are read from different places and
     /// cannot be confused for one another.
+    ///
+    /// None is issued while they are held back. The watchdog tries again until it is disarmed.
     fn break_in_only(&self) -> Result<(), DbgEngError> {
+        self.issue(&self.state.breaks.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Issues a break to the engine, unless they are held back.
+    fn issue(&self, scope: &BreakScope) -> Result<(), DbgEngError> {
+        if scope.held > 0 {
+            return Ok(());
+        }
         unsafe { self.control.SetInterrupt(DEBUG_INTERRUPT_ACTIVE) }.map_err(|source| {
             DbgEngError::Context {
                 operation: "requesting a debugger interrupt".into(),
@@ -1171,6 +1179,8 @@ struct BreakScope {
     /// Operations a host has asked to break, and that have not yet accounted for it. An entry
     /// leaves when its operation takes it, or when that operation ends without having.
     asked: std::collections::BTreeSet<OperationId>,
+    /// How many [`HeldBreaks`] there are. While there is one, no break is issued to the engine.
+    held: u32,
 }
 
 impl BreakScope {
@@ -1418,6 +1428,22 @@ impl Watchdog {
 impl Drop for Watchdog {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// No break is issued to the engine for as long as this lives: see [`DebugEngine::hold_breaks`].
+struct HeldBreaks<'a>(&'a ClientState);
+
+impl<'a> HeldBreaks<'a> {
+    fn begin(state: &'a ClientState) -> Self {
+        state.breaks.lock().unwrap_or_else(|e| e.into_inner()).held += 1;
+        Self(state)
+    }
+}
+
+impl Drop for HeldBreaks<'_> {
+    fn drop(&mut self) {
+        self.0.breaks.lock().unwrap_or_else(|e| e.into_inner()).held -= 1;
     }
 }
 
@@ -5805,6 +5831,18 @@ impl DebugEngine {
             .unwrap_or_else(|e| e.into_inner())
             .begin();
         Operation { engine: self, id }
+    }
+
+    /// Holds back every break until the guard is dropped, a deadline's and a host's alike, for
+    /// calls that one would end this process in. A host's is still filed against the operation
+    /// running, which has to look for it, and for its own deadline.
+    ///
+    /// One that is pending already would reach those calls as well, so it is dropped here. If it
+    /// was for an operation, that one still has it filed.
+    fn hold_breaks(&self) -> HeldBreaks<'_> {
+        let held = HeldBreaks::begin(&self.state);
+        let _ = self.interrupted();
+        held
     }
 
     /// A value that identifies the target this engine currently holds.
@@ -14245,6 +14283,76 @@ mod tests {
              so the next operation is stopped by it with nothing to say why"
         );
 
+        let _ = e.end_session();
+    }
+
+    /// **No break is issued while they are held back**, and a host's is filed all the same, for the
+    /// operation to find.
+    ///
+    /// There is no target here, so the engine refuses a break, which is the control: a request that
+    /// succeeds is one that it was not given.
+    #[test]
+    #[cfg(not(miri))]
+    fn test_no_break_is_issued_while_they_are_held_back() {
+        let _debuggee = one_debuggee();
+        let e = DebugEngine::new();
+        let handle = e.interrupt_handle();
+        let operation = e.begin_operation();
+        let refused = || handle.break_in_only().is_err() && handle.interrupt().is_err();
+        assert!(refused(), "the engine took a break with no target");
+        assert!(!operation.took_break_request());
+
+        let held = e.hold_breaks();
+        handle
+            .break_in_only()
+            .expect("a deadline's break was issued");
+        // The end of another guard inside this one lets none through.
+        drop(e.hold_breaks());
+        let filed = handle.interrupt().expect("a host's break was issued");
+        assert_eq!(
+            filed,
+            BreakRequest::Raised {
+                operation: operation.id
+            }
+        );
+        drop(held);
+        assert!(
+            operation.took_break_request(),
+            "a host's request that was not issued was not filed either"
+        );
+        assert!(refused(), "breaks were still held back after the guard");
+    }
+
+    /// **Holding breaks back also drops the one that is pending**, which would reach the calls it
+    /// is for, and leaves it filed against its operation.
+    #[test]
+    #[cfg(not(miri))]
+    fn test_holding_breaks_back_drops_the_one_that_is_pending() {
+        let _debuggee = one_debuggee();
+        let e = DebugEngine::new();
+        e.launch_process("ping.exe -n 30 127.0.0.1")
+            .expect("launch failed");
+        let handle = e.interrupt_handle();
+        let pending = || e.interrupted().expect("GetInterrupt failed");
+        let operation = e.begin_operation();
+
+        handle.interrupt().expect("the break failed");
+        assert!(
+            pending(),
+            "the engine holds no break, so this tells nothing"
+        );
+        handle.interrupt().expect("the break failed");
+        let held = e.hold_breaks();
+        assert!(!pending(), "a break that was pending is still there");
+        assert!(operation.took_break_request(), "and it is not filed");
+
+        handle.break_in_only().expect("the break failed");
+        assert!(!pending(), "a break was issued while they were held back");
+        drop(held);
+        handle.break_in_only().expect("the break failed");
+        assert!(pending(), "breaks were still held back after the guard");
+
+        drop(operation);
         let _ = e.end_session();
     }
 
