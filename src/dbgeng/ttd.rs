@@ -585,9 +585,7 @@ fn variant_value(value: &VARIANT) -> CallValue {
 /// Whether TTD can be asked for a value the debugger carries this way: as nothing, or as one of
 /// the numbers [`variant_value`] reads.
 ///
-/// TTD fills in a variant of the type's own carrier and hands it to the model, which copies it.
-/// For an integer of 16 bytes the carrier is an array's (`VT_ARRAY | VT_I8`), so the copy takes
-/// the integer for the array's address, and the access violation ends this process.
+/// It is not asked for an integer of 16 bytes, because that ends this process.
 fn can_be_asked_for(carrier: VARENUM) -> bool {
     let numbers = [
         VT_I1, VT_UI1, VT_I2, VT_UI2, VT_I4, VT_UI4, VT_I8, VT_UI8, VT_BOOL, VT_R4, VT_R8,
