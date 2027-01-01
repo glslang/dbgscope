@@ -234,6 +234,11 @@ pub enum DbgEngError {
     #[error("Invalid command string (contains interior NUL)")]
     InvalidCommand,
 
+    /// An expression with more text after it. The debugger evaluates as much of a text as makes an
+    /// expression and ignores the rest, so the value it has for one is not of the whole text.
+    #[error("invalid expression: {0}")]
+    InvalidExpression(String),
+
     #[error("invalid process launch: {0}")]
     InvalidLaunch(String),
 
@@ -1492,16 +1497,30 @@ fn launch_environment(entries: &[(String, String)]) -> Result<Vec<u16>, DbgEngEr
     Ok(block)
 }
 
-/// Whether `EvaluateWide` consumed an expression except for trailing whitespace.
-fn expression_tail_is_whitespace(expression: &[u16], remainder: u32) -> bool {
-    let end = expression.len().saturating_sub(1);
-    let Ok(remainder) = usize::try_from(remainder) else {
-        return false;
+/// Refuses an expression of which `EvaluateWide` left anything but whitespace, `remainder` being
+/// where it stopped.
+fn refuse_what_is_left_over(expression: &[u16], remainder: u32) -> Result<(), DbgEngError> {
+    let text = &expression[..expression.len().saturating_sub(1)];
+    let parts = usize::try_from(remainder)
+        .ok()
+        .and_then(|read| text.split_at_checked(read));
+    let Some((read, left)) = parts else {
+        return Err(DbgEngError::InvalidExpression(format!(
+            "the debugger says it read {remainder} characters of {}",
+            text.len()
+        )));
     };
-    let Some(tail) = expression.get(remainder..end) else {
-        return false;
-    };
-    String::from_utf16(tail).is_ok_and(|tail| tail.chars().all(char::is_whitespace))
+    let (read, left) = (
+        String::from_utf16_lossy(read),
+        String::from_utf16_lossy(left),
+    );
+    match left.trim() {
+        "" => Ok(()),
+        left => Err(DbgEngError::InvalidExpression(format!(
+            "{left:?} is left over after {:?}",
+            read.trim()
+        ))),
+    }
 }
 
 /// Where execution stopped after a [`DebugEngine::run_to_address`] request.
@@ -6067,13 +6086,41 @@ impl DebugEngine {
     ///
     /// The engine's ambient evaluator is restored before this returns, including when evaluation
     /// fails. The expression is passed as a parameter, not interpolated into debugger command
-    /// text, and trailing non-whitespace input is rejected rather than silently ignored.
+    /// text. Text left over after it is refused with [`DbgEngError::InvalidExpression`], which says
+    /// what that text is, and only whitespace is ignored.
     pub fn evaluate_masm_bounded(
         &self,
         expression: &str,
         timeout_ms: u32,
     ) -> Result<Bounded<MasmEvaluation>, DbgEngError> {
         let expression = to_wide(expression);
+        self.in_masm(|| {
+            self.bounded_symbol_call(timeout_ms, || {
+                let mut value = DEBUG_VALUE::default();
+                let mut remainder = 0u32;
+                unsafe {
+                    self.control.EvaluateWide(
+                        PCWSTR::from_raw(expression.as_ptr()),
+                        DEBUG_VALUE_INT64,
+                        &mut value,
+                        Some(&mut remainder),
+                    )
+                }
+                .map_err(|source| DbgEngError::Context {
+                    operation: "evaluating a MASM expression".into(),
+                    source,
+                })?;
+                refuse_what_is_left_over(&expression, remainder)?;
+                // SAFETY: `EvaluateWide` was asked for `DEBUG_VALUE_INT64`, returned success and
+                // therefore initialised the `I64` arm named by that requested tag.
+                let value = unsafe { value.Anonymous.Anonymous.I64 };
+                Ok(MasmEvaluation { value })
+            })
+        })
+    }
+
+    /// Runs `body` with expressions read as MASM, and then puts back the syntax that was in effect.
+    fn in_masm<T>(&self, body: impl FnOnce() -> Result<T, DbgEngError>) -> Result<T, DbgEngError> {
         let previous = unsafe { self.control.GetExpressionSyntax() }.map_err(|source| {
             DbgEngError::Context {
                 operation: "reading the expression syntax".into(),
@@ -6086,38 +6133,16 @@ impl DebugEngine {
                 source,
             }
         })?;
-        let evaluated = self.bounded_symbol_call(timeout_ms, || {
-            let mut value = DEBUG_VALUE::default();
-            let mut remainder = 0u32;
-            unsafe {
-                self.control.EvaluateWide(
-                    PCWSTR::from_raw(expression.as_ptr()),
-                    DEBUG_VALUE_INT64,
-                    &mut value,
-                    Some(&mut remainder),
-                )
-            }
-            .map_err(|source| DbgEngError::Context {
-                operation: "evaluating a MASM expression".into(),
-                source,
-            })?;
-            if !expression_tail_is_whitespace(&expression, remainder) {
-                return Err(DbgEngError::InvalidCommand);
-            }
-            // SAFETY: `EvaluateWide` was asked for `DEBUG_VALUE_INT64`, returned success and
-            // therefore initialised the `I64` arm named by that requested tag.
-            let value = unsafe { value.Anonymous.Anonymous.I64 };
-            Ok(MasmEvaluation { value })
-        });
-        // The watchdog is disarmed and its pending break drained before restoring ambient state,
-        // so an interrupt aimed at evaluation cannot turn the restoration itself into its victim.
+        let done = body();
+        // What `body` bounded has disarmed its watchdog and drained its pending break by now, so an
+        // interrupt aimed at that cannot turn the restoration itself into its victim.
         unsafe { self.control.SetExpressionSyntax(previous) }.map_err(|source| {
             DbgEngError::Context {
                 operation: "restoring the expression syntax".into(),
                 source,
             }
         })?;
-        evaluated
+        done
     }
 
     /// Resolves an exact symbol name under a caller-supplied deadline, preserving whether DbgEng
@@ -12678,12 +12703,12 @@ impl Drop for ScopedBreakpoint<'_> {
 #[cfg(test)]
 mod tests {
     use windows::Win32::System::Diagnostics::Debug::Extensions::{
-        DEBUG_CLASS_UNINITIALIZED, DEBUG_CLASS_USER_WINDOWS, DEBUG_KERNEL_CONNECTION,
-        DEBUG_KERNEL_DUMP, DEBUG_KERNEL_FULL_DUMP, DEBUG_KERNEL_LOCAL, DEBUG_STATUS_BREAK,
-        DEBUG_STATUS_IGNORE_EVENT, DEBUG_STATUS_NO_CHANGE, DEBUG_STATUS_OUT_OF_SYNC,
-        DEBUG_STATUS_RESTART_REQUESTED, DEBUG_STATUS_TIMEOUT, DEBUG_STATUS_WAIT_INPUT,
-        DEBUG_USER_WINDOWS_PROCESS, DEBUG_USER_WINDOWS_SMALL_DUMP, DEBUG_VALUE_0,
-        DEBUG_VALUE_INVALID, DEBUG_VALUE_TYPES,
+        DEBUG_CLASS_UNINITIALIZED, DEBUG_CLASS_USER_WINDOWS, DEBUG_EXPR_CPLUSPLUS,
+        DEBUG_KERNEL_CONNECTION, DEBUG_KERNEL_DUMP, DEBUG_KERNEL_FULL_DUMP, DEBUG_KERNEL_LOCAL,
+        DEBUG_STATUS_BREAK, DEBUG_STATUS_IGNORE_EVENT, DEBUG_STATUS_NO_CHANGE,
+        DEBUG_STATUS_OUT_OF_SYNC, DEBUG_STATUS_RESTART_REQUESTED, DEBUG_STATUS_TIMEOUT,
+        DEBUG_STATUS_WAIT_INPUT, DEBUG_USER_WINDOWS_PROCESS, DEBUG_USER_WINDOWS_SMALL_DUMP,
+        DEBUG_VALUE_0, DEBUG_VALUE_INVALID, DEBUG_VALUE_TYPES,
     };
 
     use super::*;
@@ -12977,18 +13002,76 @@ mod tests {
     fn an_evaluation_may_leave_only_trailing_whitespace() {
         let expression = to_wide("nt!Symbol + 8  \t");
         let after_expression = "nt!Symbol + 8".encode_utf16().count() as u32;
-        assert!(expression_tail_is_whitespace(&expression, after_expression));
-        assert!(expression_tail_is_whitespace(
-            &expression,
-            (expression.len() - 1) as u32
-        ));
+        assert!(refuse_what_is_left_over(&expression, after_expression).is_ok());
+        assert!(refuse_what_is_left_over(&expression, (expression.len() - 1) as u32).is_ok());
+    }
+
+    /// What tells the two syntaxes apart here is that MASM reads a number as hexadecimal.
+    #[test]
+    #[cfg(not(miri))]
+    fn an_evaluation_is_masm_in_any_syntax_and_leaves_the_session_its_own() {
+        let _debuggee = one_debuggee();
+        let e = DebugEngine::new();
+        e.launch_process("ping.exe -n 30 127.0.0.1")
+            .expect("launch failed");
+        let syntax = || unsafe { e.control.GetExpressionSyntax() };
+        // MASM last, because the syntax is the process's and the next test's too.
+        let seen = [DEBUG_EXPR_CPLUSPLUS, DEBUG_EXPR_MASM].map(|ambient| {
+            let set = unsafe { e.control.SetExpressionSyntax(ambient) };
+            let ten = e.evaluate_masm_bounded("10", 0);
+            let after = syntax();
+            let refused = e.evaluate_masm_bounded("1 2", 0);
+            (ambient, set, ten, after, refused, syntax())
+        });
+        let _ = e.end_session();
+        for (ambient, set, ten, after, refused, after_refusal) in seen {
+            set.expect("setting the syntax");
+            let ten = ten.expect("evaluating").value.map(|ten| ten.value);
+            assert_eq!(ten, Some(0x10));
+            assert_eq!(after, Ok(ambient));
+            assert!(
+                matches!(refused, Err(DbgEngError::InvalidExpression(_))),
+                "{refused:?}"
+            );
+            assert_eq!(after_refusal, Ok(ambient), "a refusal left MASM's");
+        }
     }
 
     #[test]
-    fn an_evaluation_must_not_ignore_input_or_an_invalid_remainder() {
-        let expression = to_wide("1 + unresolved");
-        assert!(!expression_tail_is_whitespace(&expression, 1));
-        assert!(!expression_tail_is_whitespace(&expression, u32::MAX));
+    fn an_evaluation_says_what_is_left_over_after_the_expression() {
+        let refused = |text: &str, read: u32| {
+            refuse_what_is_left_over(&to_wide(text), read)
+                .expect_err("text is left over")
+                .to_string()
+        };
+        assert_eq!(
+            refused("1 2", 1),
+            r#"invalid expression: "2" is left over after "1""#
+        );
+        assert_eq!(
+            refused("1 2", 2),
+            r#"invalid expression: "2" is left over after "1""#
+        );
+        assert_eq!(
+            refused("@rip;zzz ", 4),
+            r#"invalid expression: ";zzz" is left over after "@rip""#
+        );
+        // Not the whole of it: a line break and an accent are one character each.
+        assert_eq!(
+            refused("é\n2", 1),
+            r#"invalid expression: "2" is left over after "é""#
+        );
+    }
+
+    #[test]
+    fn an_evaluation_that_stopped_past_the_end_is_refused() {
+        for read in [4, 5, u32::MAX] {
+            let error = refuse_what_is_left_over(&to_wide("1 2"), read);
+            assert!(
+                matches!(&error, Err(DbgEngError::InvalidExpression(why)) if why.contains("of 3")),
+                "{read}: {error:?}"
+            );
+        }
     }
 
     #[test]
