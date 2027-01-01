@@ -36,14 +36,15 @@ use windows::Win32::System::Diagnostics::Debug::Extensions::{
     DEBUG_FORMAT_USER_SMALL_HANDLE_DATA, DEBUG_FORMAT_USER_SMALL_INDIRECT_MEMORY,
     DEBUG_FORMAT_USER_SMALL_PRIVATE_READ_WRITE_MEMORY, DEBUG_FORMAT_USER_SMALL_PROCESS_THREAD_DATA,
     DEBUG_FORMAT_USER_SMALL_THREAD_INFO, DEBUG_FORMAT_USER_SMALL_UNLOADED_MODULES,
-    DEBUG_HANDLE_DATA_BASIC, DEBUG_HANDLE_DATA_TYPE_BASIC, DEBUG_HANDLE_DATA_TYPE_OBJECT_NAME_WIDE,
-    DEBUG_HANDLE_DATA_TYPE_TYPE_NAME_WIDE, DEBUG_INTERRUPT_ACTIVE, DEBUG_KERNEL_SMALL_DUMP,
-    DEBUG_LAST_EVENT_INFO_EXCEPTION, DEBUG_MODNAME_SYMBOL_FILE, DEBUG_MODULE_PARAMETERS,
-    DEBUG_MODULE_USER_MODE, DEBUG_OUTCTL_THIS_CLIENT, DEBUG_OUTPUT_NORMAL,
-    DEBUG_PROC_DESC_NO_COMMAND_LINE, DEBUG_PROC_DESC_NO_MTS_PACKAGES, DEBUG_PROC_DESC_NO_PATHS,
-    DEBUG_PROC_DESC_NO_SERVICES, DEBUG_PROC_DESC_NO_SESSION_ID, DEBUG_PROC_DESC_NO_USER_NAME,
-    DEBUG_REGISTER_DESCRIPTION, DEBUG_REGISTER_SUB_REGISTER, DEBUG_SCOPE_GROUP_ALL,
-    DEBUG_SPECIFIC_FILTER_PARAMETERS, DEBUG_STACK_FRAME, DEBUG_STATUS_BREAK, DEBUG_STATUS_GO,
+    DEBUG_FRAME_DEFAULT, DEBUG_HANDLE_DATA_BASIC, DEBUG_HANDLE_DATA_TYPE_BASIC,
+    DEBUG_HANDLE_DATA_TYPE_OBJECT_NAME_WIDE, DEBUG_HANDLE_DATA_TYPE_TYPE_NAME_WIDE,
+    DEBUG_INTERRUPT_ACTIVE, DEBUG_KERNEL_SMALL_DUMP, DEBUG_LAST_EVENT_INFO_EXCEPTION,
+    DEBUG_MODNAME_SYMBOL_FILE, DEBUG_MODULE_PARAMETERS, DEBUG_MODULE_USER_MODE,
+    DEBUG_OUTCTL_THIS_CLIENT, DEBUG_OUTPUT_NORMAL, DEBUG_PROC_DESC_NO_COMMAND_LINE,
+    DEBUG_PROC_DESC_NO_MTS_PACKAGES, DEBUG_PROC_DESC_NO_PATHS, DEBUG_PROC_DESC_NO_SERVICES,
+    DEBUG_PROC_DESC_NO_SESSION_ID, DEBUG_PROC_DESC_NO_USER_NAME, DEBUG_REGISTER_DESCRIPTION,
+    DEBUG_REGISTER_SUB_REGISTER, DEBUG_SCOPE_GROUP_ALL, DEBUG_SPECIFIC_FILTER_PARAMETERS,
+    DEBUG_STACK_FRAME, DEBUG_STACK_FRAME_EX, DEBUG_STATUS_BREAK, DEBUG_STATUS_GO,
     DEBUG_STATUS_GO_HANDLED, DEBUG_STATUS_GO_NOT_HANDLED, DEBUG_STATUS_MASK,
     DEBUG_STATUS_NO_CHANGE, DEBUG_STATUS_NO_DEBUGGEE, DEBUG_STATUS_REVERSE_GO,
     DEBUG_STATUS_REVERSE_STEP_BRANCH, DEBUG_STATUS_REVERSE_STEP_INTO,
@@ -61,7 +62,7 @@ use windows::Win32::System::Diagnostics::Debug::Extensions::{
     DEBUG_VALUE_INT64, DEBUG_VALUE_VECTOR64, DEBUG_VALUE_VECTOR128, DebugConnectWide,
     IDebugAdvanced2, IDebugBreakpoint2, IDebugClient6, IDebugControl4, IDebugDataSpaces4,
     IDebugEventContextCallbacks, IDebugOutputCallbacksWide, IDebugRegisters, IDebugSymbolGroup2,
-    IDebugSymbols3, IDebugSystemObjects,
+    IDebugSymbols5, IDebugSystemObjects,
 };
 // The debugger data model, for what TTD publishes there and nowhere else: a replay's position.
 use windows::Win32::System::Diagnostics::Debug::Extensions::{
@@ -1947,8 +1948,19 @@ enum ReplayMark {
     Read {
         object: IModelObject,
         position: TtdPosition,
+        /// The system id of the thread that is at `position`.
         thread: Option<u32>,
+        chosen: Box<Chosen>,
     },
+}
+
+/// What is chosen in a replay, which can be another thread than the one it is on.
+///
+/// By the thread's system id, since the engine can give it another number when the replay moves.
+/// Measured 2027-01-01, mostly after the replay had run backward.
+struct Chosen {
+    thread: u32,
+    scope: Scope,
 }
 
 /// What one of [`DebugEngine::spend_pending_break_ins`]'s resumes settled about the break-ins a
@@ -3885,7 +3897,7 @@ pub struct Disassembly {
 /// `k` and every register read are answered against.
 ///
 /// Held in order to be handed back. A scope is a position in someone else's session, and its
-/// fields are the engine's own bookkeeping — a [`DEBUG_STACK_FRAME`] it walked, and an opaque
+/// fields are the engine's own bookkeeping — a [`DEBUG_STACK_FRAME_EX`] it walked, and an opaque
 /// context blob whose layout is the target's `CONTEXT` — so this is a token to return through
 /// [`DebugEngine::set_scope`] rather than a record to edit. [`DebugEngine::scope_guard`] is the
 /// usual way to use one.
@@ -3894,7 +3906,7 @@ pub struct Disassembly {
 #[derive(Clone, PartialEq)]
 pub struct Scope {
     instruction: u64,
-    frame: DEBUG_STACK_FRAME,
+    frame: DEBUG_STACK_FRAME_EX,
     /// The target's register context, verbatim. Empty when the scope carries none — see
     /// [`DebugEngine::scope`].
     context: Vec<u8>,
@@ -3910,8 +3922,9 @@ impl Scope {
         self.instruction
     }
 
-    /// The frame the scope names, as the engine walked it.
-    pub fn frame(&self) -> &DEBUG_STACK_FRAME {
+    /// The frame the scope names, as the engine walked it. Its `InlineFrameContext` says which one,
+    /// where inlined functions have the address of the one around them.
+    pub fn frame(&self) -> &DEBUG_STACK_FRAME_EX {
         &self.frame
     }
 
@@ -5369,7 +5382,7 @@ pub struct DebugEngine {
     client: IDebugClient6,
     control: IDebugControl4,
     dataspaces: IDebugDataSpaces4,
-    symbols: IDebugSymbols3,
+    symbols: IDebugSymbols5,
     /// Whether this engine opened its own session (via `DebugCreate`) and is thus
     /// responsible for ending it on `Drop`. False when wrapping a borrowed WinDbg
     /// client, so going out of scope can't stop the host's active session.
@@ -5664,7 +5677,7 @@ impl DebugEngine {
     /// - **A remote client refuses `QueryInterface` for `IUnknown`** (`0x80010103`), so
     ///   [`Self::try_from_windbg_client`] — which takes an `&IUnknown` — cannot be used to wrap
     ///   one. That is why this goes through the typed constructor. `IDebugControl4`,
-    ///   `IDebugDataSpaces4`, `IDebugSymbols3` and `IDebugAdvanced2` are all present.
+    ///   `IDebugDataSpaces4`, `IDebugSymbols5` and `IDebugAdvanced2` are all present.
     /// - **`IDebugAdvanced2::GetSymbolInformation` does not cross the transport**, so
     ///   [`Self::module_pdb`] fails with `E_INVALIDARG` against any remote session. Measured
     ///   with the client and server on the *same* architecture as well as across x86/x64, and
@@ -5746,8 +5759,8 @@ impl DebugEngine {
             .cast::<IDebugDataSpaces4>()
             .expect("[-] Failed to get debug data spaces interface");
 
-        let symbols: IDebugSymbols3 = client
-            .cast::<IDebugSymbols3>()
+        let symbols: IDebugSymbols5 = client
+            .cast::<IDebugSymbols5>()
             .expect("[-] Failed to get debug symbols interface");
 
         // Taken before `client` moves into the struct below, and shared with every other wrapper
@@ -5781,9 +5794,9 @@ impl DebugEngine {
                     source,
                 })?;
         let symbols = client
-            .cast::<IDebugSymbols3>()
+            .cast::<IDebugSymbols5>()
             .map_err(|source| DbgEngError::Context {
-                operation: "querying IDebugSymbols3".into(),
+                operation: "querying IDebugSymbols5".into(),
                 source,
             })?;
         let state = state_for(&client);
@@ -8783,10 +8796,10 @@ impl DebugEngine {
         let mut refusal = None;
         for &size in SCOPE_CONTEXT_SIZES {
             let mut instruction = 0u64;
-            let mut frame = DEBUG_STACK_FRAME::default();
+            let mut frame = DEBUG_STACK_FRAME_EX::default();
             let mut context = vec![0u8; size as usize];
             match unsafe {
-                self.symbols.GetScope(
+                self.symbols.GetScopeEx(
                     Some(&mut instruction),
                     Some(&mut frame),
                     Some(context.as_mut_ptr().cast()),
@@ -8822,10 +8835,10 @@ impl DebugEngine {
         refusal: Option<windows::core::Error>,
     ) -> Result<Scope, DbgEngError> {
         let mut instruction = 0u64;
-        let mut frame = DEBUG_STACK_FRAME::default();
+        let mut frame = DEBUG_STACK_FRAME_EX::default();
         unsafe {
             self.symbols
-                .GetScope(Some(&mut instruction), Some(&mut frame), None, 0)
+                .GetScopeEx(Some(&mut instruction), Some(&mut frame), None, 0)
         }
         .map_err(|source| DbgEngError::Context {
             operation: "reading the debugger's scope".into(),
@@ -8866,25 +8879,46 @@ impl DebugEngine {
     ///
     /// In both, the caller is the only one who can know, and a guard held across such a change
     /// restores a scope its target no longer means.
+    ///
+    /// **After `.frame /c`, `.frame` can name the frame in another way:** by the number 0, or as an
+    /// inlined function's. The registers and the stack are the same. So are its locals, except that
+    /// on x86 the engine reads them from the wrong place after `.frame /c`, and from the right one
+    /// when the scope is put back.
     pub fn set_scope(&self, scope: &Scope) -> Result<(), DbgEngError> {
         if scope.target != self.target_identity() {
             return Err(DbgEngError::ScopeFromAnotherTarget);
         }
-        unsafe {
-            self.symbols.SetScope(
-                scope.instruction,
-                Some(&scope.frame),
-                // A scope that carried no context is restored as one: passing a buffer the
-                // engine never gave us would be inventing register state.
-                if scope.context.is_empty() {
-                    None
-                } else {
-                    Some(scope.context.as_ptr().cast())
-                },
-                scope.context.len() as u32,
-            )
-        }
-        .map_err(|source| DbgEngError::Context {
+        // What tells frames apart. The frame of an inlined function is at the address of the one
+        // around it.
+        let place = |scope: &Scope| {
+            let frame = &scope.frame;
+            let inline = frame.InlineFrameContext as u16;
+            (frame.InstructionOffset, frame.FrameOffset, inline)
+        };
+        let there = || self.scope().is_ok_and(|now| place(&now) == place(scope));
+        let restore = || -> windows::core::Result<()> {
+            let symbols = &self.symbols;
+            unsafe { symbols.ResetScope() }?;
+            // The thread's own registers are not set, since `r` would say of them from then on
+            // that they were. The frame is not set with them: on x86 its locals were then read
+            // from the wrong place.
+            let context = &scope.context;
+            if !self.scope().is_ok_and(|own| own.context == *context) && scope.has_context() {
+                let (context, size) = (context.as_ptr().cast(), context.len() as u32);
+                unsafe { symbols.SetScopeEx(0, None, Some(context), size) }?;
+            }
+            // By its number before by itself, since `SetScopeEx` takes the innermost of the frames
+            // at an address. `set_scope_frame` has numbers that leave inlined functions out.
+            if !there() {
+                let number = scope.frame.FrameNumber;
+                let _ = unsafe { symbols.SetScopeFrameByIndexEx(DEBUG_FRAME_DEFAULT, number) };
+            }
+            if !there() {
+                unsafe { symbols.SetScopeEx(scope.instruction, Some(&scope.frame), None, 0) }?;
+            }
+            Ok(())
+        };
+        restore().map_err(|source| DbgEngError::Context {
             operation: "restoring the debugger's scope".into(),
             source,
         })
@@ -9520,18 +9554,62 @@ impl DebugEngine {
     /// `None` means *not a trace* and nothing else. Where the target type itself cannot be read,
     /// the model is asked whether there is a TTD session (`@$cursession.TTD`) instead, so an
     /// unreadable type is not taken for an answer in either direction.
+    ///
+    /// **It is the chosen thread's.** Each thread of a recording has a position of its own, where it
+    /// goes on next, and the replay is where the thread of the engine's last event is.
     pub fn ttd_position(&self) -> Result<Option<TtdPosition>, DbgEngError> {
         Ok(self.ttd_position_object()?.map(|(_, position)| position))
+    }
+
+    /// Whether the target is a replay, which the model is asked when the engine will not say.
+    fn is_a_replay(&self) -> bool {
+        match self.debuggee_type() {
+            Ok(kind) => kind.is_ttd_replay(),
+            Err(_) => self.evaluate_model("@$cursession.TTD").is_ok(),
+        }
+    }
+
+    /// Runs `body` with the thread chosen that the replay is on, in its innermost frame, and then
+    /// chooses again what was chosen before, which it returns as well.
+    fn on_replay_thread<T>(
+        &self,
+        body: impl FnOnce(&Self) -> Result<T, DbgEngError>,
+    ) -> Result<(T, Chosen), DbgEngError> {
+        let chosen = Chosen {
+            thread: self.current_thread_system_id()?,
+            scope: self.scope()?,
+        };
+        let run = || {
+            let on = match self.last_event()? {
+                Some(event) if event.thread != DEBUG_ANY_ID => event.thread,
+                _ => self.current_thread_engine_id()?,
+            };
+            // Its innermost frame is chosen with it, also where the thread was chosen already.
+            self.set_current_thread_engine_id(on)?;
+            body(self)
+        };
+        let made = run();
+        let back = self.choose(&chosen);
+        let made = made?;
+        back?;
+        Ok((made, chosen))
+    }
+
+    fn choose(&self, chosen: &Chosen) -> Result<(), DbgEngError> {
+        let objects = self.system_objects()?;
+        let number = unsafe { objects.GetThreadIdBySystemId(chosen.thread) };
+        let number = number.map_err(|source| DbgEngError::Context {
+            operation: format!("finding thread {:#x} again", chosen.thread),
+            source,
+        })?;
+        self.set_current_thread_engine_id(number)?;
+        self.set_scope(&chosen.scope)
     }
 
     /// [`Self::ttd_position`] with the model object it was read from, which is what a travel back
     /// needs — see [`ReplayMark`].
     fn ttd_position_object(&self) -> Result<Option<(IModelObject, TtdPosition)>, DbgEngError> {
-        let replay = match self.debuggee_type() {
-            Ok(kind) => kind.is_ttd_replay(),
-            Err(_) => self.evaluate_model("@$cursession.TTD").is_ok(),
-        };
-        if !replay {
+        if !self.is_a_replay() {
             return Ok(None);
         }
         let read = || -> windows::core::Result<(IModelObject, TtdPosition)> {
@@ -9577,13 +9655,25 @@ impl DebugEngine {
     }
 
     /// Where the replay is, taken before a run that may be cut short — see [`ReplayMark`].
+    ///
+    /// **Where its own thread is, whichever is chosen.** With another one chosen, going back to that
+    /// one's position moved the replay on in time. Measured 2027-01-01 in a recording of four
+    /// threads: stopped at `2B1:0`, with another of them chosen, it was left at `32C:0`.
     fn replay_mark(&self) -> ReplayMark {
-        match self.ttd_position_object() {
-            Ok(None) => ReplayMark::NotAReplay,
-            Ok(Some((object, position))) => ReplayMark::Read {
+        if !self.is_a_replay() {
+            return ReplayMark::NotAReplay;
+        }
+        let read = self.on_replay_thread(|engine| {
+            let at = engine.ttd_position_object()?;
+            let (object, position) = at.ok_or(DbgEngError::NotAReplay)?;
+            Ok((object, position, engine.current_thread_system_id().ok()))
+        });
+        match read {
+            Ok(((object, position, thread), chosen)) => ReplayMark::Read {
                 object,
                 position,
-                thread: self.current_thread_system_id().ok(),
+                thread,
+                chosen: Box::new(chosen),
             },
             Err(_) => ReplayMark::Unread,
         }
@@ -9601,7 +9691,7 @@ impl DebugEngine {
     /// Measured: the travel leaves the engine at a break (`DEBUG_STATUS_BREAK`), so there is
     /// nothing to pump after it, and takes about 1.5 ms on the traces it was measured on.
     fn rewind_replay(&self, mark: ReplayMark) -> Option<ReplayLanding> {
-        let (object, position, thread) = match mark {
+        let (object, position, thread, chosen) = match mark {
             ReplayMark::NotAReplay => return None,
             ReplayMark::Unread => {
                 return Some(ReplayLanding::NotRewound {
@@ -9613,12 +9703,15 @@ impl DebugEngine {
                 object,
                 position,
                 thread,
-            } => (object, position, thread),
+                chosen,
+            } => (object, position, thread, chosen),
         };
         let sought = call_model_method(&object, "SeekTo");
         let now = self.ttd_position().ok().flatten();
         let on = self.current_thread_system_id().ok();
-        if sought.is_ok() && now == Some(position) && on == thread {
+        // The seek chose the thread it came to, in its innermost frame.
+        let back = sought.is_ok() && now == Some(position) && on == thread;
+        if back && self.choose(&chosen).is_ok() {
             Some(ReplayLanding::Rewound { to: position })
         } else {
             Some(ReplayLanding::NotRewound {
@@ -9645,7 +9738,7 @@ impl DebugEngine {
         })
     }
 
-    /// The loaded modules, read through `IDebugSymbols3` — what `lm` renders above its
+    /// The loaded modules, read through `IDebugSymbols5` — what `lm` renders above its
     /// `Unloaded modules:` line, as data.
     ///
     /// Ordered as the engine holds them (by load order), and **loaded modules only**. The tail of
@@ -18529,6 +18622,124 @@ mod tests {
         e.end_session().expect("end_session failed");
         let _ = attached.kill();
         let _ = attached.wait();
+    }
+
+    /// For the test below to be stopped in: a function that is called from an inlined one.
+    #[cfg(not(miri))]
+    mod inlined {
+        #[inline(never)]
+        pub fn stopped_in(depth: u32) -> u32 {
+            std::hint::black_box(depth)
+        }
+        #[inline(always)]
+        fn inner(depth: u32) -> u32 {
+            stopped_in(depth + 1) + 1
+        }
+        #[inline(always)]
+        fn outer(depth: u32) -> u32 {
+            inner(depth + 1) + 1
+        }
+        #[inline(never)]
+        pub fn around(depth: u32) -> u32 {
+            outer(depth + 1) + 1
+        }
+    }
+
+    /// The program that the test below runs.
+    #[test]
+    #[cfg(not(miri))]
+    fn a_program_that_calls_from_an_inlined_function() {
+        assert_eq!(inlined::around(0), 6);
+    }
+
+    /// Inlined functions have the address of the one around them, so each of the engine's ways to
+    /// choose a frame by its address chooses one for all of them.
+    #[test]
+    #[cfg(not(miri))]
+    fn a_scope_of_any_frame_comes_back_and_leaves_the_registers_as_they_were() {
+        let _debuggee = one_debuggee();
+        let program = std::env::current_exe().expect("no path to this program");
+        let beside = program.parent().and_then(|path| path.to_str()).unwrap();
+        let e = DebugEngine::new();
+        e.set_symbol_path(beside).expect("no symbol path");
+        let run = "a_program_that_calls_from_an_inlined_function";
+        let run = format!("{}::{run}", module_path!().split_once("::").unwrap().1);
+        e.launch_process(&format!("\"{}\" --exact {run}", program.display()))
+            .expect("launch failed");
+        let said = |command: &str| e.execute_command(command).expect(command);
+        let stem = program.file_stem().and_then(|name| name.to_str()).unwrap();
+        let function = format!(
+            "{}!{}::inlined::stopped_in",
+            stem.replace('-', "_"),
+            module_path!()
+        );
+        let at = e.symbol_offset(&function).expect("no such function");
+        said(&format!("bp {at:#x}"));
+        e.execute_and_wait("g", 60_000).expect("it did not run");
+        assert_eq!(e.instruction_pointer().expect("no ip"), at);
+
+        let choose = |state: &str| (said(".cxr"), said(state));
+        // `r` would also say of a thread's own registers that they had been set.
+        let text = || ["dv", "r", "k"].map(said);
+        // Stopped where the function begins, and then where it returns to, in the inlined one.
+        for stop in 0..2 {
+            if stop == 1 {
+                e.execute_and_wait("gu", 60_000).expect("no return");
+            }
+            // A frame, and then one with its registers, far enough out that they are not the thread's.
+            let states = (0..6).map(|number| format!(".frame {number}"));
+            let states = states.chain((4..6).map(|number| format!(".frame /c {number}")));
+            let mut inlined = Vec::new();
+            for (number, state) in states.enumerate() {
+                choose(&state);
+                let (saved, context, chosen) = (
+                    e.scope().expect("scope failed"),
+                    e.debugger_context().expect("debugger_context failed"),
+                    text(),
+                );
+                if said(".frame").contains("(Inline") {
+                    inlined.push(number);
+                }
+                let same = |from: &str| {
+                    assert_eq!(text(), chosen, "{state} from {from}");
+                    let now = e.scope().expect("scope failed");
+                    // The engine counts that one's frame anew: see `set_scope`.
+                    if state.contains("/c") {
+                        let place = |scope: &Scope| (scope.instruction, scope.frame.FrameOffset);
+                        assert_eq!(place(&now), place(&saved), "{state} from {from}");
+                        assert!(now.context == saved.context, "{state} from {from}");
+                    } else {
+                        assert_eq!(now, saved, "{state} from {from}");
+                    }
+                };
+                for other in 0..6 {
+                    let other = format!(".frame {other}");
+                    choose(&other);
+                    e.set_scope(&saved).expect("set_scope failed");
+                    same(&other);
+                    choose(&other);
+                    e.set_debugger_context(&context)
+                        .expect("set_debugger_context failed");
+                    same(&other);
+                }
+            }
+            assert!(inlined.starts_with(&[1 - stop, 2 - stop]), "{inlined:?}");
+            said(".cxr");
+        }
+
+        // A scope whose registers are not those that the thread has now has them set.
+        said(".frame 0");
+        let (earlier, registers) = (e.scope().unwrap(), said("r"));
+        e.execute_and_wait("t", 60_000).expect("no step");
+        let now = e.scope().unwrap();
+        assert_ne!(now, earlier);
+        e.set_scope(&earlier).expect("set_scope failed");
+        assert_eq!(e.scope().unwrap(), earlier);
+        let set = said("r").replace("Last set context:\n", "");
+        assert_eq!(set, registers);
+        e.set_scope(&now).expect("set_scope failed");
+        assert_eq!(e.scope().unwrap(), now);
+        e.end_session().expect("end_session failed");
     }
 
     /// A full context is rejected before its process id can be applied to a successor target.
