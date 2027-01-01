@@ -33,7 +33,9 @@ All notable changes to this project are documented here. The format follows
   pattern with a `;` or a line break in it: TTD runs the debugger's `x` for a pattern that it cannot
   evaluate, and what follows a `;` there would run as another command. Each returns a
   `TtdListing` that keeps the first `limit` records, counts the rest without reading them, and
-  stops at a bound with the count it had. Alongside them: `ttd_threads`, `ttd_lifetime`,
+  stops at a bound with the count it had. That is between two records: no break is let through to
+  TTD, because none was seen to stop it and one that came while it looked for functions ended the
+  process. Alongside them: `ttd_threads`, `ttd_lifetime`,
   `ttd_seek` (confirmed arrival), `ttd_excursion` (put back where it was, reporting the
   `ReplayLanding`), `ttd_accesses_at` / `ttd_accesses_in` (`MemoryForPositionRange`, which with the
   execute kind lists the instructions that ran), the bounded searches back
