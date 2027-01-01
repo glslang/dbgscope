@@ -25,7 +25,9 @@ All notable changes to this project are documented here. The format follows
 
 - **Typed TTD queries.** `ttd_calls`, `ttd_memory` and `ttd_events` read a replay's
   `Calls`, `Memory` and `Events` through the data model, with patterns, address ranges and access
-  masks passed as method arguments rather than spliced into an expression. Each returns a
+  masks passed as method arguments rather than spliced into an expression. `ttd_calls` refuses a
+  pattern with a `;` or a line break in it: TTD runs the debugger's `x` for a pattern that it cannot
+  evaluate, and what follows a `;` there would run as another command. Each returns a
   `TtdListing` that keeps the first `limit` records, counts the rest without reading them, and
   stops at a bound with the count it had. Alongside them: `ttd_threads`, `ttd_lifetime`,
   `ttd_seek` (confirmed arrival), `ttd_excursion` (put back where it was, reporting the

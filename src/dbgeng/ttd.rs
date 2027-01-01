@@ -8,8 +8,14 @@
 //! **What a caller passes reaches the model as method arguments, never as expression text.** A
 //! function pattern or a register name is a string object handed to the method's `Call`; the only
 //! expressions evaluated are the literal roots written in this file (`@$cursession.TTD`,
-//! `@$curprocess.TTD`, `@$curthread.TTD`). So there is nothing for a quote or a semicolon in a
-//! pattern to break out of.
+//! `@$curprocess.TTD`, `@$curthread.TTD`). So there is nothing for a quote in one to break out of.
+//!
+//! **TTD makes a command of a function pattern all the same.** For one that it cannot evaluate, it
+//! runs the debugger's `x` with the pattern as its text. A `;` ends that command and starts
+//! another: `kernelbase!WriteFil[e]; r $t0 = 0x5678` set `$t0`. So [`DebugEngine::ttd_calls`]
+//! refuses a pattern that has one. Measured 2027-01-01 on x64 and x86 (dbgeng 10.0.29661.1004, TTD
+//! 1.11.617.0): of 1,081 characters put in that place, line breaks among them, only the `;` did it.
+//! TTD refused the same text in a register's name, and ran nothing.
 //!
 //! Measured 2026-12-14 on an ARM64 host (dbgeng 10.0.29617.1000, TTD 1.11.610.0) against a
 //! purpose-built recording, and the basis of every shape read below:
@@ -377,6 +383,18 @@ fn string_argument(manager: &IDataModelManager, text: &str) -> windows::core::Re
     // The model copies an intrinsic; the string this variant owns is released here either way.
     let _ = unsafe { VariantClear(&mut variant) };
     object
+}
+
+/// Refuses a function pattern that has more in it than one command's text: see the top of this
+/// file. A line break ended nothing when that was measured. It is refused with the `;` because no
+/// function's name has one.
+fn refuse_a_second_command(pattern: &str) -> Result<(), DbgEngError> {
+    if pattern.contains([';', '\n', '\r']) {
+        return Err(DbgEngError::InvalidTtdQuery(format!(
+            "a function pattern cannot have a `;` or a line break in it, as {pattern:?} does"
+        )));
+    }
+    Ok(())
 }
 
 /// An unsigned integer the model can be handed as a method argument.
@@ -1018,6 +1036,9 @@ impl DebugEngine {
     /// patterns are one query whose calls come back in one position order. `limit` caps the
     /// records kept, not the count — see [`TtdListing`] — and `timeout_ms` of 0 means unbounded.
     ///
+    /// A pattern with a `;` or a line break in it is refused before TTD is asked, because TTD can
+    /// run what follows a `;` as a debugger command.
+    ///
     /// What a call was passed and returned is TTD's account of it, less what is not so: see
     /// [`TtdCall`]. TTD is not asked for an integer of 16 bytes, because that ends the process.
     ///
@@ -1037,6 +1058,9 @@ impl DebugEngine {
             return Err(DbgEngError::InvalidTtdQuery(
                 "a call query needs at least one function pattern".into(),
             ));
+        }
+        for pattern in patterns {
+            refuse_a_second_command(pattern)?;
         }
         let set = self.instruction_set();
         let declared = RefCell::new(HashMap::new());
@@ -1662,6 +1686,65 @@ mod tests {
             TtdAccessMask::parse(""),
             Err(DbgEngError::InvalidTtdQuery(_))
         ));
+    }
+
+    #[test]
+    fn test_a_pattern_with_a_second_command_in_it_is_refused() {
+        for pattern in [
+            "kernelbase!WriteFil[e]; r $t0 = 0x5678",
+            // A quote did not keep what follows from running.
+            "kernelbase!WriteFil[e]\"; r $t0 = 0x5678",
+            "; r $t0 = 0x5678",
+            "kernelbase!WriteFile;",
+            "kernelbase!WriteFil[e]\n r $t0 = 0x5678",
+            "kernelbase!WriteFil[e]\r r $t0 = 0x5678",
+        ] {
+            assert!(
+                matches!(
+                    refuse_a_second_command(pattern),
+                    Err(DbgEngError::InvalidTtdQuery(_))
+                ),
+                "{pattern:?}"
+            );
+        }
+        for pattern in [
+            "kernelbase!WriteFile",
+            "kernelbase!Virtual*",
+            "kernelbase![R]egOpenKeyExW",
+            "probe!operator \"\" _km",
+            "probe!std::vector<int,std::allocator<int> >::push_back",
+            "probe!`anonymous namespace'::operator()",
+        ] {
+            assert!(refuse_a_second_command(pattern).is_ok(), "{pattern:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn test_calls_are_not_asked_for_by_a_pattern_with_a_second_command_in_it() {
+        let _debuggee = super::super::tests::one_debuggee();
+        let engine = DebugEngine::new();
+        let ask = |patterns: &[&str]| engine.ttd_calls(patterns, 1, 0);
+        // The control: with no target, patterns that may be asked for fail for want of one.
+        assert!(matches!(
+            ask(&["kernelbase!WriteFile", "kernelbase!CreateFileW"]),
+            Err(DbgEngError::NoDebuggee)
+        ));
+        for patterns in [
+            [
+                "kernelbase!WriteFil[e]; r $t0 = 1",
+                "kernelbase!CreateFileW",
+            ],
+            [
+                "kernelbase!CreateFileW",
+                "kernelbase!WriteFil[e]; r $t0 = 1",
+            ],
+        ] {
+            assert!(
+                matches!(ask(&patterns), Err(DbgEngError::InvalidTtdQuery(_))),
+                "{patterns:?}"
+            );
+        }
     }
 
     #[test]
