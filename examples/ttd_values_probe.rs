@@ -28,8 +28,8 @@
 //! * Both: of `deep`'s four calls, TTD found a return for the first and the last. For the others it
 //!   gives 0, and the method nothing.
 //!
-//! What `ttd_calls` says of `__vectorcall`, of C++'s pointers to member functions and of what
-//! overruns TTD's record was measured the same day on C++ programs, which this does not have.
+//! What `ttd_calls` says of `__vectorcall` and of C++'s pointers to member functions was measured
+//! the same day on C++ programs, which this does not have.
 
 use std::hint::black_box;
 
@@ -86,9 +86,7 @@ struct Case {
     returned: Option<Option<(u64, String)>>,
     /// Asking TTD for its values would end this process.
     wide: bool,
-    /// So can listing it in a 32-bit program, since its arguments are longer than TTD's record of
-    /// a call has room for (`ttd_calls`). Listing the C functions here ended this process in 11
-    /// runs of 74.
+    /// Listing it in a 32-bit program can end this process (`ttd_calls`).
     too_long: bool,
 }
 
