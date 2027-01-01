@@ -505,6 +505,22 @@ const KERNEL_ATTACH_WAIT_MS: u32 = 60_000;
 /// read a scope for at all.
 const SCOPE_CONTEXT_SIZES: &[u32] = &[716, 912, 1232, 2048, 4096, 8192, 16384, 32768, 65536];
 
+/// Whether two register contexts, as `GetScope` gives them, have the same registers.
+///
+/// Bit 1 of the flags is left out on x86 and x64. The processor always has it set, and a live thread
+/// that stopped at a breakpoint is read without it once another thread was chosen in between. It was
+/// the one difference then, on both, with a processor breakpoint set and without.
+fn same_registers(one: &[u8], other: &[u8]) -> bool {
+    // Where a `CONTEXT` of that size has its `EFlags`.
+    let flags = match one.len() {
+        716 => Some(0xc0),
+        1232 => Some(0x44),
+        _ => None,
+    };
+    let differ = |at: usize| (one[at] ^ other[at]) & if flags == Some(at) { !2 } else { !0 } != 0;
+    one.len() == other.len() && !(0..one.len()).any(differ)
+}
+
 /// Buffer sizes offered to `GetStoredEventInformation` for a stored event's register context,
 /// smallest first.
 ///
@@ -3903,8 +3919,10 @@ pub struct Disassembly {
 /// [`DebugEngine::set_scope`] rather than a record to edit. [`DebugEngine::scope_guard`] is the
 /// usual way to use one.
 ///
-/// Compares by value, so "the scope did not move" is a thing a caller can assert.
-#[derive(Clone, PartialEq)]
+/// Compares by value, so "the scope did not move" is a thing a caller can assert. Bit 1 of an x86 or
+/// x64 target's flags is left out. Such a processor always has it set, but a live thread can be read
+/// with it at one time and without it at another.
+#[derive(Clone)]
 pub struct Scope {
     instruction: u64,
     frame: DEBUG_STACK_FRAME_EX,
@@ -3914,6 +3932,13 @@ pub struct Scope {
     /// Which target this was read from, so a restore cannot land on a later one. See
     /// [`DebugEngine::target_identity`].
     target: u64,
+}
+
+impl PartialEq for Scope {
+    fn eq(&self, other: &Self) -> bool {
+        let rest = |scope: &Self| (scope.instruction, scope.frame, scope.target);
+        rest(self) == rest(other) && same_registers(&self.context, &other.context)
+    }
 }
 
 impl Scope {
@@ -8904,7 +8929,9 @@ impl DebugEngine {
             // that they were. The frame is not set with them: on x86 its locals were then read
             // from the wrong place.
             let context = &scope.context;
-            if !self.scope().is_ok_and(|own| own.context == *context) && scope.has_context() {
+            let own = self.scope();
+            let own = own.is_ok_and(|own| same_registers(&own.context, context));
+            if !own && scope.has_context() {
                 let (context, size) = (context.as_ptr().cast(), context.len() as u32);
                 unsafe { symbols.SetScopeEx(0, None, Some(context), size) }?;
             }
@@ -18646,6 +18673,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_the_bit_that_a_processor_always_has_set_makes_no_other_registers() {
+        // x86, ARM64 and x64, and where the first and the last have their flags.
+        for (size, flags) in [(716, Some(0xc0)), (912, None), (1232, Some(0x44))] {
+            let registers = vec![0x46; size];
+            assert!(same_registers(&registers, &registers));
+            assert!(!same_registers(&registers, &registers[1..]));
+            for at in [0, 0x44, 0xc0, size - 1] {
+                for bit in 0..8 {
+                    let mut changed = registers.clone();
+                    changed[at] ^= 1 << bit;
+                    let same = flags == Some(at) && bit == 1;
+                    assert_eq!(same_registers(&registers, &changed), same, "{size} {at:#x}");
+                    assert_eq!(same_registers(&changed, &registers), same, "{size} {at:#x}");
+                }
+            }
+        }
+    }
+
     /// The program that the test below runs.
     #[test]
     #[cfg(not(miri))]
@@ -18687,6 +18733,17 @@ mod tests {
             if stop == 1 {
                 e.execute_and_wait("gu", 60_000).expect("no return");
             }
+            // With another thread chosen in between: see `same_registers`.
+            said(".frame 1");
+            let (context, frame) = (e.debugger_context().unwrap(), said(".frame"));
+            let other = u32::from(context.thread_engine_id == 0);
+            e.set_current_thread_engine_id(other)
+                .expect("no other thread");
+            e.set_debugger_context(&context)
+                .expect("set_debugger_context failed");
+            assert_eq!(said(".frame"), frame);
+            let registers = said("r");
+            assert!(!registers.contains("Last set"), "{registers}");
             // A frame, and then one with its registers, far enough out that they are not the thread's.
             let states = (0..6).map(|number| format!(".frame {number}"));
             let states = states.chain((4..6).map(|number| format!(".frame /c {number}")));
