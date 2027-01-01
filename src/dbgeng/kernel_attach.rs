@@ -346,6 +346,8 @@ fn validate_observation(requested: Option<HRESULT>) -> Result<(), DbgEngError> {
 mod tests {
     use super::*;
     use windows::Win32::System::Diagnostics::Debug::Extensions::DEBUG_OUTPUT_WARNING;
+    #[cfg(not(miri))]
+    use windows::Win32::System::Diagnostics::Debug::Extensions::IDebugOutputCallbacks;
 
     #[cfg(not(miri))]
     #[implement(IDebugOutputCallbacks)]

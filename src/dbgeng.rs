@@ -18,7 +18,7 @@ use thiserror::Error;
 use windows::Win32::Foundation::{
     E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, E_UNEXPECTED, S_FALSE, S_OK,
 };
-use windows::core::{HRESULT, IUnknown, Interface, PCSTR, PCWSTR};
+use windows::core::{HRESULT, IUnknown, Interface, PCSTR, PCWSTR, w};
 
 // Import the necessary Windows Debug Engine interfaces
 use windows::Win32::System::Diagnostics::Debug::Extensions::{
@@ -60,7 +60,7 @@ use windows::Win32::System::Diagnostics::Debug::Extensions::{
     DEBUG_VALUE_FLOAT128, DEBUG_VALUE_INT8, DEBUG_VALUE_INT16, DEBUG_VALUE_INT32,
     DEBUG_VALUE_INT64, DEBUG_VALUE_VECTOR64, DEBUG_VALUE_VECTOR128, DebugConnectWide,
     IDebugAdvanced2, IDebugBreakpoint2, IDebugClient6, IDebugControl4, IDebugDataSpaces4,
-    IDebugEventContextCallbacks, IDebugOutputCallbacks, IDebugRegisters, IDebugSymbolGroup2,
+    IDebugEventContextCallbacks, IDebugOutputCallbacksWide, IDebugRegisters, IDebugSymbolGroup2,
     IDebugSymbols3, IDebugSystemObjects,
 };
 // The debugger data model, for what TTD publishes there and nowhere else: a replay's position.
@@ -1450,6 +1450,14 @@ fn is_running_status(status: u32) -> bool {
 /// Encodes a `&str` as a NUL-terminated UTF-16 buffer for the `*Wide` DbgEng APIs.
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// A command for `ExecuteWide`, which reads one up to its first NUL.
+fn command_text(command: &str) -> Result<Vec<u16>, DbgEngError> {
+    if command.contains('\0') {
+        return Err(DbgEngError::InvalidCommand);
+    }
+    Ok(to_wide(command))
 }
 
 fn launch_wide(label: &str, value: &str) -> Result<Vec<u16>, DbgEngError> {
@@ -7696,32 +7704,31 @@ impl DebugEngine {
     /// The fault the guard prevents is a `STATUS_ACCESS_VIOLATION` inside DbgEng, which no
     /// `catch_unwind` traps.
     fn execute_fixed_command(&self, command: &str) -> Result<String, DbgEngError> {
-        // DbgEng reads a NUL-terminated C string; a `&str` is not NUL-terminated,
-        // so build a `CString` and keep it alive for the duration of `Execute`.
-        let cmd_c = CString::new(command).map_err(|_| DbgEngError::InvalidCommand)?;
-        let cmd = PCSTR::from_raw(cmd_c.as_ptr() as *const u8);
+        // Kept alive for as long as the engine reads it.
+        let text = command_text(command)?;
+        let cmd = PCWSTR::from_raw(text.as_ptr());
 
         // Buffer accumulates output across the many Output() callbacks DbgEng emits
         // (one per chunk/line) — it must append, not overwrite.
         let (output_callbacks, output_buffer) = OutputCallbacks::new();
-        let output_interface: IDebugOutputCallbacks = output_callbacks.into();
+        let output_interface: IDebugOutputCallbacksWide = output_callbacks.into();
 
         // Set the output callbacks
         unsafe {
             self.client
-                .SetOutputCallbacks(Some(&output_interface))
+                .SetOutputCallbacksWide(&output_interface)
                 .map_err(DbgEngError::CommandFailed)?;
         }
 
         // Execute the command
         let result = unsafe {
             self.control
-                .Execute(DEBUG_OUTCTL_THIS_CLIENT, cmd, DEBUG_EXECUTE_ECHO)
+                .ExecuteWide(DEBUG_OUTCTL_THIS_CLIENT, cmd, DEBUG_EXECUTE_ECHO)
         };
 
         // Always detach the callbacks before `output_interface`/`output_buffer` drop.
         unsafe {
-            let _ = self.client.SetOutputCallbacks(None);
+            let _ = self.client.SetOutputCallbacksWide(None);
         }
         let output_buffer = captured_output(&output_buffer);
 
@@ -7789,8 +7796,8 @@ impl DebugEngine {
         max_output_bytes: Option<usize>,
     ) -> Result<LimitedCommandRun, DbgEngError> {
         self.refuse_without_a_debuggee()?;
-        let cmd_c = CString::new(command).map_err(|_| DbgEngError::InvalidCommand)?;
-        let cmd = PCSTR::from_raw(cmd_c.as_ptr() as *const u8);
+        let text = command_text(command)?;
+        let cmd = PCWSTR::from_raw(text.as_ptr());
 
         // A request that arrives from here on names this operation and only this one; one aimed at
         // an earlier operation is invisible to it, so there is nothing to clear and nothing that
@@ -7799,10 +7806,10 @@ impl DebugEngine {
 
         let (output_callbacks, output_buffer, output_truncated) =
             OutputCallbacks::with_limit(max_output_bytes);
-        let output_interface: IDebugOutputCallbacks = output_callbacks.into();
+        let output_interface: IDebugOutputCallbacksWide = output_callbacks.into();
         unsafe {
             self.client
-                .SetOutputCallbacks(Some(&output_interface))
+                .SetOutputCallbacksWide(&output_interface)
                 .map_err(DbgEngError::CommandFailed)?;
         }
 
@@ -7819,14 +7826,14 @@ impl DebugEngine {
 
         let result = unsafe {
             self.control
-                .Execute(DEBUG_OUTCTL_THIS_CLIENT, cmd, DEBUG_EXECUTE_ECHO)
+                .ExecuteWide(DEBUG_OUTCTL_THIS_CLIENT, cmd, DEBUG_EXECUTE_ECHO)
         };
 
         let by_watchdog = watchdog.is_some_and(Watchdog::disarm);
 
         // Always detach the callbacks before `output_interface`/`output_buffer` drop.
         unsafe {
-            let _ = self.client.SetOutputCallbacks(None);
+            let _ = self.client.SetOutputCallbacksWide(None);
         }
         let output_buffer = captured_output(&output_buffer);
 
@@ -8117,32 +8124,32 @@ impl DebugEngine {
         // call.
         self.refuse_without_a_debuggee()?;
 
-        let cmd_c = CString::new(command).map_err(|_| DbgEngError::InvalidCommand)?;
-        let cmd = PCSTR::from_raw(cmd_c.as_ptr() as *const u8);
+        let text = command_text(command)?;
+        let cmd = PCWSTR::from_raw(text.as_ptr());
 
         // Before the run and before the capture, so the evaluation prints into neither.
         let mark = self.replay_mark();
 
         let (output_callbacks, output_buffer) = OutputCallbacks::new();
-        let output_interface: IDebugOutputCallbacks = output_callbacks.into();
+        let output_interface: IDebugOutputCallbacksWide = output_callbacks.into();
 
         unsafe {
             self.client
-                .SetOutputCallbacks(Some(&output_interface))
+                .SetOutputCallbacksWide(&output_interface)
                 .map_err(DbgEngError::CommandFailed)?;
         }
 
         // Initiate execution, then pump events until the target stops again.
         let exec = unsafe {
             self.control
-                .Execute(DEBUG_OUTCTL_THIS_CLIENT, cmd, DEBUG_EXECUTE_ECHO)
+                .ExecuteWide(DEBUG_OUTCTL_THIS_CLIENT, cmd, DEBUG_EXECUTE_ECHO)
         };
         let pumped = exec
             .is_ok()
             .then(|| self.pump(Bound::Watchdog(timeout_ms), &operation));
 
         unsafe {
-            let _ = self.client.SetOutputCallbacks(None);
+            let _ = self.client.SetOutputCallbacksWide(None);
         }
         let output_buffer = captured_output(&output_buffer);
 
@@ -8299,17 +8306,17 @@ impl DebugEngine {
         // run state printed only its own echo, and the breakpoint banner, module loads and stop
         // reason all arrive here.
         let (output_callbacks, output_buffer) = OutputCallbacks::new();
-        let output_interface: IDebugOutputCallbacks = output_callbacks.into();
+        let output_interface: IDebugOutputCallbacksWide = output_callbacks.into();
         unsafe {
             self.client
-                .SetOutputCallbacks(Some(&output_interface))
+                .SetOutputCallbacksWide(&output_interface)
                 .map_err(DbgEngError::CommandFailed)?;
         }
 
         let pumped = self.pump(Bound::Watchdog(timeout_ms), &operation);
 
         unsafe {
-            let _ = self.client.SetOutputCallbacks(None);
+            let _ = self.client.SetOutputCallbacksWide(None);
         }
         let output_buffer = captured_output(&output_buffer);
 
@@ -8398,23 +8405,20 @@ impl DebugEngine {
         // path, including the `?` returns below.
         let _breakpoint = ScopedBreakpoint::at(self, address)?;
 
-        let cmd_c = CString::new("g").map_err(|_| DbgEngError::InvalidCommand)?;
-        let cmd = PCSTR::from_raw(cmd_c.as_ptr() as *const u8);
-
         // As in `execute_and_wait`: where a replay stands, so a run cut short can be put back.
         let mark = self.replay_mark();
 
         let (output_callbacks, output_buffer) = OutputCallbacks::new();
-        let output_interface: IDebugOutputCallbacks = output_callbacks.into();
+        let output_interface: IDebugOutputCallbacksWide = output_callbacks.into();
         unsafe {
             self.client
-                .SetOutputCallbacks(Some(&output_interface))
+                .SetOutputCallbacksWide(&output_interface)
                 .map_err(DbgEngError::CommandFailed)?;
         }
 
         let exec = unsafe {
             self.control
-                .Execute(DEBUG_OUTCTL_THIS_CLIENT, cmd, DEBUG_EXECUTE_ECHO)
+                .ExecuteWide(DEBUG_OUTCTL_THIS_CLIENT, w!("g"), DEBUG_EXECUTE_ECHO)
         };
         // One wait for every target type: `WaitForEvent(INFINITE)` bounded by a watchdog that
         // Ctrl+Breaks at `timeout_ms`. A *finite* wait cannot be used here even where DbgEng
@@ -8448,7 +8452,7 @@ impl DebugEngine {
         let expired = matches!(cut_short, Some(Interruption::Deadline { .. }));
 
         unsafe {
-            let _ = self.client.SetOutputCallbacks(None);
+            let _ = self.client.SetOutputCallbacksWide(None);
         }
         let output_buffer = captured_output(&output_buffer);
 
@@ -12436,9 +12440,12 @@ impl Drop for DebuggerContextGuard<'_> {
     }
 }
 
-// Output callbacks implementation to capture command output
+/// Captures what a command prints, as UTF-8.
+///
+/// **Wide, because the narrow interface hands text out in the system's code page.** What is not
+/// ASCII in that is not UTF-8 either, and a line with any of it in was dropped.
 #[windows::core::implement(
-    windows::Win32::System::Diagnostics::Debug::Extensions::IDebugOutputCallbacks
+    windows::Win32::System::Diagnostics::Debug::Extensions::IDebugOutputCallbacksWide
 )]
 #[derive(Debug)]
 pub struct OutputCallbacks {
@@ -12492,10 +12499,10 @@ fn captured_output(buffer: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
 }
 
 #[allow(non_snake_case)]
-impl windows::Win32::System::Diagnostics::Debug::Extensions::IDebugOutputCallbacks_Impl
+impl windows::Win32::System::Diagnostics::Debug::Extensions::IDebugOutputCallbacksWide_Impl
     for OutputCallbacks_Impl
 {
-    fn Output(&self, _mask: u32, text: &PCSTR) -> windows::core::Result<()> {
+    fn Output(&self, _mask: u32, text: &PCWSTR) -> windows::core::Result<()> {
         // `self` (the generated `_Impl` wrapper) derefs to the inner `OutputCallbacks`,
         // so access the field directly. The previous `self as *const OutputCallbacks`
         // cast reinterpreted the COM wrapper's header as our struct (UB) — it read a
@@ -12503,12 +12510,11 @@ impl windows::Win32::System::Diagnostics::Debug::Extensions::IDebugOutputCallbac
         if text.is_null() {
             return Ok(());
         }
-        let c_str = unsafe { std::ffi::CStr::from_ptr(text.0 as *const i8) };
-        if let Ok(str_slice) = c_str.to_str() {
-            // Append: DbgEng calls Output() once per chunk, so clearing here would
-            // discard everything but the final chunk.
-            self.capture(str_slice);
-        }
+        // SAFETY: the engine's text is NUL-terminated, and valid until this returns.
+        let text = String::from_utf16_lossy(unsafe { text.as_wide() });
+        // Append: DbgEng calls Output() once per chunk, so clearing here would
+        // discard everything but the final chunk.
+        self.capture(&text);
         Ok(())
     }
 }
@@ -13257,6 +13263,37 @@ mod tests {
         assert_eq!(output, "a");
         assert!(output.len() <= 2);
         assert!(truncated.load(Ordering::Relaxed));
+    }
+
+    /// **Text that is not ASCII reaches the engine, and comes back from it, as it is.** The narrow
+    /// calls take and give the system's code page. There the pattern would meet two or more
+    /// characters for each such letter, and the line with the process's own arguments in it would
+    /// be dropped.
+    #[test]
+    #[cfg(not(miri))]
+    fn test_a_command_and_what_it_prints_keep_text_that_is_not_ascii() {
+        let _debuggee = one_debuggee();
+        let e = DebugEngine::new();
+        e.launch_process("ping.exe größe жук")
+            .expect("launch failed");
+        let given = e.execute_command(r#"? $spat("größe жук", "gr??e ???")"#);
+        // `CommandLine.Buffer` of the PEB's `ProcessParameters`.
+        let printed = e.execute_command(if cfg!(target_pointer_width = "64") {
+            "du /c 80 poi(poi(@$peb+20)+78)"
+        } else {
+            "du /c 80 poi(poi(@$peb+10)+44)"
+        });
+        let _ = e.end_session();
+        let (given, printed) = (given.expect("$spat failed"), printed.expect("du failed"));
+        assert!(given.contains(": 1 ="), "the engine was given {given:?}");
+        assert!(printed.contains("größe жук"), "du printed {printed:?}");
+    }
+
+    #[test]
+    fn test_a_command_with_a_nul_in_it_is_refused() {
+        let text = command_text("r\0; k");
+        assert!(matches!(text, Err(DbgEngError::InvalidCommand)));
+        assert_eq!(command_text("é").ok(), Some(vec![0xe9, 0]));
     }
 
     /// Runs a drain over a scripted sequence of resumes, as [`DebugEngine::spend_pending_break_ins`]
