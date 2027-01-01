@@ -16,6 +16,8 @@ All notable changes to this project are documented here. The format follows
   queries, and `InvalidExpression`; an exhaustive match adds their arms.
 - `evaluate_masm_bounded` refuses an expression with more text after it as `InvalidExpression`. That
   was `InvalidCommand`.
+- `OutputCallbacks` implements `IDebugOutputCallbacksWide` in place of `IDebugOutputCallbacks`, so it
+  goes to `SetOutputCallbacksWide`.
 - `Operand` gains `Vector`; an exhaustive match adds its arm. What was the text
   `Operand::Other("v17.d[1]")` or `Operand::Other("{v0, v1}")` is one now, and so is the register
   `dup` fills. Its `Display` gives the text, with the elements: `{v0.4s,v1.4s}`.
@@ -109,6 +111,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **Text that is not ASCII was lost on its way to the debugger and back.** A command went to the
+  narrow `Execute` as UTF-8, which reads it in the system's code page, and what one printed came
+  back in that code page and was dropped unless it happened to be UTF-8. It was dropped by the piece
+  the engine handed over, so an `x` that matched one name with an `ö` in it could print nothing at
+  all. Commands and their output go through the engine's wide calls now.
 - `evaluate_masm_bounded` said that an expression with more text after it, such as `1 2`, was an
   invalid command string with a NUL in it. It says which text is left over.
 - An A64 structure load or store of one lane comes back unread where bits are set that an element
