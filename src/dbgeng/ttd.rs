@@ -27,7 +27,8 @@
 //!   carry types: a `Raw` one is then a number of the declared type, or a sentence for what is
 //!   not one ([`TtdCall`]). A function declared to return nothing has an empty `RawReturnValue`;
 //! * a memory record carries `AccessType` (a string), `IP`, `Address`, `Size`, `Value` and the same
-//!   position pair; an event, `Type` and `Position` with a `Module` or `Thread` record beside them;
+//!   position pair; an event, `Type` and `Position` with a `Module`, `Thread` or `Exception` record
+//!   beside them;
 //! * calls and accesses come back **in position order**;
 //! * `PrevMemoryAccess` answers an object with no value when nothing matches, rather than an
 //!   error.
@@ -242,6 +243,57 @@ pub struct TtdThread {
     pub id: u32,
 }
 
+/// An exception as TTD lists it, which is not always as the program had it:
+///
+/// * one that the program raised is at `ntdll!RtlRaiseException` here, whatever address its record
+///   has. It is listed again at that address if Windows' kernel sent it on, as it does for a 32-bit
+///   program and for one that it takes to be debugged;
+/// * a `__fastfail` is a `0xc0000025` at address 0, and not a `0xc0000409`;
+/// * the `int 2dh` of a 64-bit program is a 0 at address 0, and that of a 32-bit one was not listed;
+/// * it has no parameters. [`DebugEngine::ttd_exception`] finds those.
+///
+/// One raised with `NtRaiseException` or `RaiseFailFastException` was not listed at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TtdException {
+    pub code: u32,
+    /// `EXCEPTION_NONCONTINUABLE` and friends. On x64, Windows sets `0x80` in those of a raised one
+    /// before a handler has them, which can be after this.
+    pub flags: u32,
+    /// The instruction it came from.
+    pub address: u64,
+    /// The address of the record this one is nested inside, or `None` at the outermost.
+    pub nested: Option<u64>,
+}
+
+/// An exception in a recording, and where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TtdExceptionAt {
+    pub position: TtdPosition,
+    pub exception: TtdException,
+}
+
+/// The exception that a replay is at, and its neighbours: [`DebugEngine::ttd_exception`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TtdExceptionHere {
+    /// Where the replay is.
+    pub position: TtdPosition,
+    /// The engine's id for the thread that is there, whichever is chosen. It can be another one when
+    /// the replay comes back.
+    pub thread: u32,
+    /// The exception at that position, as TTD lists it.
+    pub exception: Option<TtdException>,
+    /// The record of it, with its parameters. `None` where that was not found, as for a
+    /// `__fastfail`, for which the program is not given one.
+    pub record: Option<ExceptionRecord>,
+    /// The last exception before that position.
+    pub before: Option<TtdExceptionAt>,
+    /// The first exception after it.
+    pub after: Option<TtdExceptionAt>,
+    /// What stopped the reading of TTD's list before its end, when something did. The exceptions
+    /// here are then only of the part that was read.
+    pub cut_short: Option<Interruption>,
+}
+
 /// What a TTD event recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TtdEventKind {
@@ -249,9 +301,7 @@ pub enum TtdEventKind {
     ModuleUnloaded(TtdModule),
     ThreadCreated(TtdThread),
     ThreadTerminated(TtdThread),
-    /// An exception. Its fields are not read: no recording this was measured on raised one, and
-    /// a field read from documentation alone is a field that can be wrong in silence.
-    Exception,
+    Exception(TtdException),
     /// A type this build does not know, kept by name.
     Other(String),
 }
@@ -907,6 +957,15 @@ fn read_thread(object: &IModelObject) -> windows::core::Result<TtdThread> {
     })
 }
 
+fn read_exception(object: &IModelObject) -> windows::core::Result<TtdException> {
+    Ok(TtdException {
+        code: key_u32(object, "Code")?,
+        flags: key_u32(object, "Flags")?,
+        address: key_u64(object, "ProgramCounter")?,
+        nested: Some(key_u64(object, "RecordAddress")?).filter(|nested| *nested != 0),
+    })
+}
+
 fn read_event(object: &IModelObject) -> windows::core::Result<TtdEvent> {
     let kind = match key_string(object, "Type")?.as_str() {
         "ModuleLoaded" => TtdEventKind::ModuleLoaded(read_module(object)?),
@@ -915,7 +974,7 @@ fn read_event(object: &IModelObject) -> windows::core::Result<TtdEvent> {
         "ThreadTerminated" => {
             TtdEventKind::ThreadTerminated(read_thread(&model_key(object, "Thread")?)?)
         }
-        "Exception" => TtdEventKind::Exception,
+        "Exception" => TtdEventKind::Exception(read_exception(&model_key(object, "Exception")?)?),
         other => TtdEventKind::Other(other.to_string()),
     };
     Ok(TtdEvent {
@@ -937,6 +996,92 @@ fn read_thread_span(object: &IModelObject) -> windows::core::Result<TtdThreadSpa
         lifetime: span("Lifetime")?,
         active: span("ActiveTime")?,
     })
+}
+
+/// The last exception in `events` before `here`, the one there, and the first after it.
+fn exceptions_around(
+    events: &[TtdEvent],
+    here: TtdPosition,
+) -> (
+    Option<TtdExceptionAt>,
+    Option<TtdException>,
+    Option<TtdExceptionAt>,
+) {
+    let exceptions = || {
+        events.iter().filter_map(|event| match event.kind {
+            TtdEventKind::Exception(exception) => Some(TtdExceptionAt {
+                position: event.position,
+                exception,
+            }),
+            _ => None,
+        })
+    };
+    let before = exceptions().filter(|at| at.position < here);
+    let there = exceptions().find(|at| at.position == here);
+    let after = exceptions().filter(|at| at.position > here);
+    (
+        before.max_by_key(|at| at.position),
+        there.map(|at| at.exception),
+        after.min_by_key(|at| at.position),
+    )
+}
+
+/// How many parameters an exception record has room for.
+const MOST_PARAMETERS: usize = 15;
+
+/// Whether `record` is of the exception that TTD lists as `listed`.
+fn is_of(record: &ExceptionRecord, listed: &TtdException) -> bool {
+    *listed
+        == TtdException {
+            code: record.code,
+            flags: record.flags,
+            address: record.address,
+            nested: record.nested,
+        }
+}
+
+/// The number in `bytes`, the first of them lowest.
+fn number(bytes: &[u8]) -> u64 {
+    let bytes = bytes.iter().rev();
+    bytes.fold(0, |number, byte| number << 8 | u64::from(*byte))
+}
+
+/// Reads the `EXCEPTION_RECORD` at `address` of a program whose pointers have `width` bytes. `read`
+/// reads as many bytes as it is asked for, or none.
+fn exception_record(
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+    address: u64,
+    width: usize,
+) -> Option<ExceptionRecord> {
+    // The code, the flags, the nested record, the address and how many parameters there are.
+    let size = 12 + 2 * width;
+    let head = read(address, size)?;
+    let field = |at: usize, size: usize| number(&head[at..at + size]);
+    let count = field(8 + 2 * width, 4) as usize;
+    let parameters = match count {
+        0 => Vec::new(),
+        1..=MOST_PARAMETERS => {
+            let first = address.checked_add(size.next_multiple_of(width) as u64)?;
+            read(first, count * width)?
+        }
+        _ => return None,
+    };
+    Some(ExceptionRecord {
+        code: field(0, 4) as u32,
+        flags: field(4, 4) as u32,
+        address: field(8 + width, width),
+        parameters: parameters.chunks_exact(width).map(number).collect(),
+        nested: Some(field(8, width)).filter(|nested| *nested != 0),
+    })
+}
+
+/// How wide a pointer is in code of `set`.
+fn pointer_width(set: InstructionSet) -> Option<usize> {
+    match set {
+        InstructionSet::Amd64 | InstructionSet::Arm64 => Some(8),
+        InstructionSet::X86 => Some(4),
+        InstructionSet::Other(_) => None,
+    }
 }
 
 /// Where the accesses the model's previous-access search does not see from `here` begin: the
@@ -1518,6 +1663,164 @@ impl DebugEngine {
         )
     }
 
+    /// The exception that the replay is at, from the recording, and the nearest ones to it.
+    ///
+    /// **[`Self::last_event`] has it only where a run or a step stopped at it.** After a seek, the
+    /// engine's last event is a breakpoint without parameters, `0x80000003`, at whatever
+    /// instruction the replay came to. So it is after [`Self::ttd_excursion`].
+    ///
+    /// Which exception it is comes from [`Self::ttd_events`], which `timeout_ms` is the bound of.
+    /// Its parameters are not in that list, and are read where the program has them:
+    ///
+    /// * for one that it raised, in the record it passed to `RtlRaiseException`. The address is then
+    ///   the one that function returns to, as in the record that a handler is given;
+    /// * for any other, in the record that Windows put on its stack, one step on. This moves the
+    ///   replay there and back, unless the engine's last event is this exception and has them.
+    ///
+    /// **What an access violation's parameters say is the recorder's, and can be wrong.** It put a
+    /// write to `0x1234` down as a read of `0x1220`. Of what there is no access to, it had most
+    /// writes as reads, and most addresses rounded down to 32 bytes. What the instruction was going
+    /// to do is in its operands and the registers, which are those it started with.
+    ///
+    /// Measured 2027-01-01 on x64 and x86 (dbgeng 10.0.29661.1004, TTD 1.11.617.0, recorded by TTD
+    /// 1.11.584.0); `examples/ttd_exceptions_probe.rs` is the record. Nothing of it was measured on
+    /// ARM64.
+    pub fn ttd_exception(&self, timeout_ms: u32) -> Result<TtdExceptionHere, DbgEngError> {
+        self.require_replay()?;
+        let (here, _) = self.on_replay_thread(|engine| {
+            let position = engine.require_replay()?;
+            let listing = engine.ttd_events(usize::MAX, timeout_ms)?;
+            let (before, exception, after) = exceptions_around(&listing.records, position);
+            let record = match &exception {
+                Some(listed) => engine.record_of(listed, position)?,
+                None => None,
+            };
+            Ok(TtdExceptionHere {
+                position,
+                thread: engine.current_thread_engine_id()?,
+                exception,
+                record,
+                before,
+                after,
+                cut_short: listing.cut_short,
+            })
+        })?;
+        Ok(here)
+    }
+
+    /// The record of `listed`, which the replay is at, with its thread chosen.
+    fn record_of(
+        &self,
+        listed: &TtdException,
+        position: TtdPosition,
+    ) -> Result<Option<ExceptionRecord>, DbgEngError> {
+        let set = self.instruction_set();
+        let Some(width) = pointer_width(set) else {
+            return Ok(None);
+        };
+        if let Some(raised) = self.raised_record(listed, set, width) {
+            return Ok(Some(raised));
+        }
+        // Without parameters it says no more than `listed` does, and after a seek it is made up.
+        let told = self.last_event()?.and_then(|event| event.exception);
+        let told = told.filter(|told| is_of(told, listed) && !told.parameters.is_empty());
+        if told.is_some() {
+            return Ok(told);
+        }
+        let (given, landing) =
+            self.ttd_excursion(|engine| engine.given_record(listed, position, set, width))?;
+        match landing {
+            ReplayLanding::Rewound { .. } => given,
+            ReplayLanding::NotRewound { left_at, .. } => Err(DbgEngError::TtdSeekMissed {
+                asked: position,
+                arrived: left_at,
+            }),
+        }
+    }
+
+    /// The record that the program raises `listed` with, when the replay is at the start of
+    /// `RtlRaiseException`.
+    fn raised_record(
+        &self,
+        listed: &TtdException,
+        set: InstructionSet,
+        width: usize,
+    ) -> Option<ExceptionRecord> {
+        let (name, past) = self.symbol_for(listed.address)?;
+        let raises = past == 0 && name.rsplit('!').next() == Some("RtlRaiseException");
+        if !raises || self.instruction_pointer().ok()? != listed.address {
+            return None;
+        }
+        let register = |name| self.integer_register(name).ok();
+        let (argument, caller) = match set {
+            InstructionSet::Amd64 => (register("rcx")?, self.pointer_at(register("rsp")?, width)?),
+            InstructionSet::X86 => {
+                let stack = register("esp")?;
+                let argument = self.pointer_at(stack.checked_add(4)?, width)?;
+                (argument, self.pointer_at(stack, width)?)
+            }
+            InstructionSet::Arm64 => (register("x0")?, register("lr")?),
+            InstructionSet::Other(_) => return None,
+        };
+        let read = |address, size| self.read_memory(address, size).ok();
+        // Windows puts the address into it after this.
+        let record = ExceptionRecord {
+            address: listed.address,
+            ..exception_record(read, argument, width)?
+        };
+        is_of(&record, listed).then_some(ExceptionRecord {
+            address: caller,
+            ..record
+        })
+    }
+
+    /// The record of `listed` that Windows gave the program, from where its thread goes on after
+    /// `position`. Moves the replay there.
+    fn given_record(
+        &self,
+        listed: &TtdException,
+        position: TtdPosition,
+        set: InstructionSet,
+        width: usize,
+    ) -> Result<Option<ExceptionRecord>, DbgEngError> {
+        let next = TtdPosition {
+            sequence: position.sequence,
+            steps: position.steps.saturating_add(1),
+        };
+        let thread = self.current_thread_system_id()?;
+        let on = match self.ttd_seek(next) {
+            Err(DbgEngError::TtdSeekMissed {
+                arrived: Some(on), ..
+            }) if on > position => on,
+            // With a step after it, the instruction ran, and Windows gave the program nothing.
+            Ok(()) | Err(DbgEngError::TtdSeekMissed { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // After a miss the memory can be of another time, and is not after this.
+        self.ttd_seek(position)?;
+        self.ttd_seek(on)?;
+        if self.current_thread_system_id()? != thread {
+            return Ok(None);
+        }
+        // Where `KiUserExceptionDispatcher` looks for it. ARM64's place is the one Wine uses.
+        let place = match set {
+            InstructionSet::Amd64 => self.integer_register("rsp")?.checked_add(0x4f0),
+            InstructionSet::X86 => self.pointer_at(self.integer_register("esp")?, width),
+            InstructionSet::Arm64 => self.integer_register("sp")?.checked_add(0x3b0),
+            InstructionSet::Other(_) => None,
+        };
+        let read = |address, size| self.read_memory(address, size).ok();
+        let record = place.and_then(|place| exception_record(read, place, width));
+        Ok(record.filter(|record| is_of(record, listed)))
+    }
+
+    /// The pointer of `width` bytes at `address`.
+    fn pointer_at(&self, address: u64, width: usize) -> Option<u64> {
+        self.read_memory(address, width)
+            .ok()
+            .map(|bytes| number(&bytes))
+    }
+
     /// The memory accesses the instruction at `position` made, of the kinds `access` names:
     /// `@$cursession.TTD.MemoryForPositionRange(0, max, mask, position, position + 1)`.
     ///
@@ -1701,7 +2004,10 @@ impl DebugEngine {
     }
 
     /// Runs `body`, then puts the replay back where it was — position and current thread — and
-    /// says whether it got there.
+    /// says whether it got there. The thread and the frame that were chosen are chosen again.
+    ///
+    /// **The exception that a run or a step stopped at is lost**, from [`Self::last_event`] and from
+    /// `.lastevent`. [`Self::ttd_exception`] finds it again.
     ///
     /// The travel back is [`ReplayLanding`]'s, the same confirmed `SeekTo` the bounded run paths
     /// use, so `Rewound` means both were read back and matched. Refused up front when the replay's
@@ -1974,6 +2280,7 @@ impl DebugEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD32;
 
     #[test]
     fn the_unseen_step_is_the_one_before_or_the_previous_sequence() {
@@ -2062,6 +2369,159 @@ mod tests {
         assert!(ran_nothing_before(&threads, 0x10, at(6, 0)));
         assert!(!ran_nothing_before(&threads, 0x10, at(0x2f, 4)));
         assert!(!ran_nothing_before(&threads, 0x30, at(7, 0)));
+    }
+
+    #[test]
+    fn test_the_exception_at_a_position_and_the_nearest_to_it_are_told_apart() {
+        let at = |sequence, steps| TtdPosition { sequence, steps };
+        let exception = |code| TtdException {
+            code,
+            flags: 0,
+            address: 0x1000,
+            nested: None,
+        };
+        let raised = |position, code| TtdEvent {
+            position,
+            kind: TtdEventKind::Exception(exception(code)),
+        };
+        let thread = TtdThread {
+            unique_id: 3,
+            id: 0x1a2c,
+        };
+        // In an order of their own, and with an event of another kind nearer and at the same place.
+        let events = [
+            raised(at(0x30, 0), 4),
+            raised(at(0x10, 0), 1),
+            raised(at(0x20, 7), 3),
+            raised(at(0x20, 0), 2),
+            TtdEvent {
+                position: at(0x20, 3),
+                kind: TtdEventKind::ThreadCreated(thread),
+            },
+            TtdEvent {
+                position: at(0x28, 0),
+                kind: TtdEventKind::ThreadTerminated(thread),
+            },
+        ];
+        let codes = |here| {
+            let (before, there, after) = exceptions_around(&events, here);
+            let code = |found: Option<TtdExceptionAt>| found.map(|found| found.exception.code);
+            (code(before), there.map(|there| there.code), code(after))
+        };
+        assert_eq!(codes(at(0x10, 0)), (None, Some(1), Some(2)));
+        assert_eq!(codes(at(0x20, 0)), (Some(1), Some(2), Some(3)));
+        assert_eq!(codes(at(0x20, 3)), (Some(2), None, Some(3)));
+        assert_eq!(codes(at(0x28, 0)), (Some(3), None, Some(4)));
+        assert_eq!(codes(at(0x30, 1)), (Some(4), None, None));
+        let (before, ..) = exceptions_around(&events, at(0x20, 7));
+        assert_eq!(before.map(|before| before.position), Some(at(0x20, 0)));
+        assert_eq!(
+            exceptions_around(&events[4..], at(0x20, 3)),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn test_a_record_is_of_the_exception_that_has_all_it_says_but_the_parameters() {
+        let listed = TtdException {
+            code: 0xe000_0003,
+            flags: 0x81,
+            address: 0x7ff9_f651_56ca,
+            nested: Some(0x95_ce30_f630),
+        };
+        let record = ExceptionRecord {
+            code: 0xe000_0003,
+            flags: 0x81,
+            address: 0x7ff9_f651_56ca,
+            parameters: vec![1, 2],
+            nested: Some(0x95_ce30_f630),
+        };
+        assert!(is_of(&record, &listed));
+        let changes: [fn(&mut ExceptionRecord); 4] = [
+            |record| record.code = 0xe000_0004,
+            |record| record.flags = 1,
+            |record| record.address += 1,
+            |record| record.nested = None,
+        ];
+        for (n, change) in changes.iter().enumerate() {
+            let mut other = record.clone();
+            change(&mut other);
+            assert!(!is_of(&other, &listed), "change {n}");
+        }
+    }
+
+    #[test]
+    fn test_a_record_is_read_as_windows_lays_it_out() {
+        const AT: u64 = 0x1000;
+        // Windows' own definitions, as the bytes of a program's memory from `AT` to `end`.
+        fn bytes<T>(record: &T) -> &[u8] {
+            unsafe { std::slice::from_raw_parts((&raw const *record).cast(), size_of::<T>()) }
+        }
+        let read = |bytes: &[u8], width, end: usize| {
+            let read = |address: u64, size: usize| {
+                let from = address.checked_sub(AT)? as usize;
+                bytes[..end].get(from..from + size).map(<[u8]>::to_vec)
+            };
+            exception_record(read, AT, width)
+        };
+        let code = windows::Win32::Foundation::NTSTATUS(0xc000_0005_u32 as i32);
+        for count in [0, 2, 15] {
+            let mut wide = EXCEPTION_RECORD64 {
+                ExceptionCode: code,
+                ExceptionFlags: 0x81,
+                ExceptionRecord: 0x95_ce30_f630,
+                ExceptionAddress: 0x7ff7_01c5_1440,
+                NumberParameters: count,
+                __unusedAlignment: 0xcccc_cccc,
+                ExceptionInformation: std::array::from_fn(|n| 0x1111_1111_0000_0100 + n as u64),
+            };
+            let read_wide = ExceptionRecord {
+                code: 0xc000_0005,
+                flags: 0x81,
+                address: 0x7ff7_01c5_1440,
+                parameters: wide.ExceptionInformation[..count as usize].to_vec(),
+                nested: Some(0x95_ce30_f630),
+            };
+            // Not a byte past the last parameter is needed, and the last one is.
+            let end = 0x20 + 8 * count as usize;
+            assert_eq!(read(bytes(&wide), 8, end), Some(read_wide.clone()));
+            if count > 0 {
+                assert_eq!(read(bytes(&wide), 8, end - 1), None);
+            }
+            wide.ExceptionRecord = 0;
+            let outermost = read(bytes(&wide), 8, end).unwrap();
+            assert_eq!(outermost.nested, None);
+
+            let narrow = EXCEPTION_RECORD32 {
+                ExceptionCode: code,
+                ExceptionFlags: 1,
+                ExceptionRecord: 0x001e_f748,
+                ExceptionAddress: 0x007d_15f4,
+                NumberParameters: count,
+                ExceptionInformation: std::array::from_fn(|n| 0xffff_ff00 + n as u32),
+            };
+            let parameters = narrow.ExceptionInformation[..count as usize].iter();
+            let read_narrow = ExceptionRecord {
+                code: 0xc000_0005,
+                flags: 1,
+                address: 0x007d_15f4,
+                parameters: parameters.map(|parameter| u64::from(*parameter)).collect(),
+                nested: Some(0x001e_f748),
+            };
+            let end = 0x14 + 4 * count as usize;
+            assert_eq!(read(bytes(&narrow), 4, end), Some(read_narrow));
+        }
+        // No record has more than it has room for, so this is not one.
+        let full = EXCEPTION_RECORD64 {
+            NumberParameters: 16,
+            ..Default::default()
+        };
+        let followed = [bytes(&full), &[0; 16]].concat();
+        assert_eq!(read(&followed, 8, followed.len()), None);
+        assert_eq!(
+            exception_record(|_, size| Some(vec![1; size]), u64::MAX - 8, 8),
+            None
+        );
     }
 
     #[test]

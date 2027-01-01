@@ -104,6 +104,10 @@ features = [
     # (issue #129). Test-only: a consumer of the library resolves neither.
     "Win32_System_Console",
     "Win32_UI_WindowsAndMessaging",
+    # A vectored exception handler, which is how `ttd_exceptions_probe` keeps what it is given, and
+    # the lookup of a function that `windows` has of the wrong DLL.
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
 ]
 
 # docs.rs builds on Linux, where this crate does not compile at all. `default-target` is

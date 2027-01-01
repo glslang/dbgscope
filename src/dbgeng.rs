@@ -10,8 +10,9 @@ mod kernel_attach;
 mod ttd;
 
 pub use ttd::{
-    TtdAccessAt, TtdAccessKind, TtdAccessMask, TtdCall, TtdEvent, TtdEventKind, TtdListing,
-    TtdMemoryAccess, TtdModule, TtdRegisterWrite, TtdThread, TtdThreadSpan,
+    TtdAccessAt, TtdAccessKind, TtdAccessMask, TtdCall, TtdEvent, TtdEventKind, TtdException,
+    TtdExceptionAt, TtdExceptionHere, TtdListing, TtdMemoryAccess, TtdModule, TtdRegisterWrite,
+    TtdThread, TtdThreadSpan,
 };
 
 use thiserror::Error;

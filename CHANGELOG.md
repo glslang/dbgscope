@@ -53,6 +53,13 @@ All notable changes to this project are documented here. The format follows
   another time after a seek that missed, is said on the methods it comes through. The model's own
   error sentence is carried in the error rather than a bare
   `HRESULT`. `examples/ttd_query_probe.rs` and `examples/ttd_answers_probe.rs` are the record.
+- **`ttd_exception` gives the exception that a replay is at**, however the replay came there. After a
+  seek the engine's own last event is a breakpoint that the program never had, so this takes the
+  exception from TTD's list, which `ttd_events` gives with its code, flags and address as well. Its
+  parameters are not in that list. They are read where the program has them. It also names the
+  thread and the nearest exceptions before and after. Not all that TTD lists, or that its recorder
+  puts down as the parameters of an access violation, is what the program had: `TtdException` and
+  `ttd_exception` say what was seen to differ. `examples/ttd_exceptions_probe.rs` is the record.
 - **An A64 instruction that moves vector elements says which.** `Operand::Vector` gives the
   registers a structure load or store, `ins`, `dup`, `umov`, `smov` or an upper-half `fmov` names,
   how wide their elements are, and which of them it moves; `VectorOperand::bytes` is that as a range
