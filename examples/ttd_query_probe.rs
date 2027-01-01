@@ -66,16 +66,26 @@ fn main() {
     let order: Vec<String> = all.records.iter().map(|c| c.start.to_string()).collect();
     println!("both: {} calls, in order {order:?}", all.total);
 
-    // A pattern with a quote in it reaches the model as a string argument, never as text.
+    // A pattern reaches the model as a string argument, so a quote in one is only text.
     println!(
-        "hostile pattern: {:?}",
+        "a quote in a pattern: {:?}",
         engine
-            .ttd_calls(
-                &["kernelbase!WriteFile\").Count(); .kill; (\""],
-                5,
-                BOUND_MS
-            )
+            .ttd_calls(&["kernelbase!WriteFile\").Count()"], 5, BOUND_MS)
             .map(|l| (l.total, l.complete))
+    );
+    // TTD runs the debugger's `x` for a pattern it cannot evaluate, with the pattern as its text.
+    // `dx` passes on whatever it is given, and a `;` there starts another command.
+    let second = "kernelbase!WriteFil[e]; r $t0 = 0x5678";
+    engine.execute_command("r $t0 = 0").expect("clear $t0");
+    let asked = format!("dx @$cursession.TTD.Calls(\"{second}\").Count()");
+    println!("through dx: {:?}", engine.execute_command(&asked));
+    println!(
+        "  $t0: {:x?}",
+        engine.evaluate_masm_bounded("@$t0", BOUND_MS)
+    );
+    println!(
+        "through ttd_calls: {:?}",
+        engine.ttd_calls(&[second], 5, BOUND_MS).map(|l| l.total)
     );
     println!(
         "no such function: {:?}",
