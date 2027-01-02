@@ -1180,7 +1180,9 @@ const EVERYWHERE: std::ops::Range<u64> = 0..u64::MAX;
 
 /// How many steps before a call's start its call instruction is looked for. That is the last one
 /// before, unless the call went by way of a jump, as through an import thunk or the check of a
-/// guarded call.
+/// guarded call. On ARM64 it is also how far back from a return, and from where a function saved its
+/// return address, that address is looked for, and what a sequence has to be shorter than to be
+/// looked at as a whole.
 const NEAR: u64 = 32;
 
 /// A run of the function that Windows takes a thread out of calls with.
@@ -1188,17 +1190,18 @@ const NEAR: u64 = 32;
 struct Unwind {
     start: TtdPosition,
     /// The frame it goes to, an address on the stack: the return addresses of the calls it leaves
-    /// are below that, and the others are not. It is 0 where it leaves all of them.
+    /// are below that, and the others are not. It is 0 where it leaves all of them. ARM64 does
+    /// without it.
     frame: u64,
 }
 
-/// The function of [`Unwind`], which the handler of an exception calls, and on x64 `longjmp` too.
-/// `None` where [`EndCheck`] cannot use it: ARM64 has the return address in a register.
+/// The function of [`Unwind`], which the handler of an exception calls, and on x64 and ARM64
+/// `longjmp` too.
 fn unwinder(set: InstructionSet) -> Option<&'static str> {
     match set {
-        InstructionSet::Amd64 => Some("ntdll!RtlUnwindEx"),
+        InstructionSet::Amd64 | InstructionSet::Arm64 => Some("ntdll!RtlUnwindEx"),
         InstructionSet::X86 => Some("ntdll!RtlUnwind"),
-        InstructionSet::Arm64 | InstructionSet::Other(_) => None,
+        InstructionSet::Other(_) => None,
     }
 }
 
@@ -1233,23 +1236,36 @@ fn puts_return_address(access: &TtdMemoryAccess, place: u64) -> bool {
         && (1..=15).contains(&place.wrapping_sub(access.instruction))
 }
 
+/// Whether `value` is the address `place` as an ARM64 function may have saved it. `pacibsp` signs it
+/// in the bits above those that an address of a program has.
+fn is_saved(value: u64, place: u64) -> bool {
+    (value ^ place) << 17 == 0
+}
+
+/// Where the ARM64 call instruction is that returns to `place`.
+fn caller(place: u64) -> u64 {
+    place.wrapping_sub(crate::arm64::INSTRUCTION_BYTES as u64)
+}
+
 /// Finds the calls that TTD has ending where they did not.
 ///
 /// **TTD takes a thread's next arrival at a call's return address for the call's return**, unless
 /// the stack pointer is then below where it was when the call was made. Read from TTDAnalyze.dll
-/// 1.11.617.0, and measured with it. A call that an exception left never returns. So what it is
-/// given is the return of a later call from the same place, or of an earlier one that was made from
-/// there further up the stack. Or nothing returned, and a `catch` block or a loop went on from the
-/// instruction after the call.
+/// 1.11.617.0 and measured with it, and on ARM64 measured with 1.11.610.0. A call that an exception
+/// left never returns. So what it is given is the return of a later call from the same place, or of
+/// an earlier one that was made from there further up the stack. Or nothing returned, and a `catch`
+/// block or a loop went on from the instruction after the call.
 ///
 /// Only the ends in doubt are looked at: that of a call during which the unwinder ran, and the one
 /// that two calls of one function share. **A call returned there if the return went by the call's
 /// own return address**: if that is where it read the address from, and no later call had put one
-/// there. Where that cannot be told, the call keeps the end.
+/// there. [`Self::left_on_arm64`] says how that is told where the address is in a register. Where it
+/// cannot be told, the call keeps the end.
 ///
 /// The last call instruction to run before a call starts need not be its own. A function can end in
 /// a jump to another, and may have called from the same place by then.
 struct EndCheck<Q> {
+    set: InstructionSet,
     /// By unique thread id, in position order, and as late as the last end.
     unwinds: HashMap<u32, Vec<Unwind>>,
     /// What the recording has of accesses to some addresses in some stretch of it, of the kinds
@@ -1317,10 +1333,16 @@ where
     /// Which of `calls` the thread left without returning from. They share one end.
     fn left(&mut self, calls: &[&TtdCall]) -> Result<Vec<bool>, E> {
         let none = vec![false; calls.len()];
-        // What ran before the first step of a sequence is not known.
-        let Some(end) = calls[0].end.filter(|end| end.steps > 0) else {
+        let Some(end) = calls[0].end else {
             return Ok(none);
         };
+        if self.set == InstructionSet::Arm64 {
+            return self.left_on_arm64(calls, end);
+        }
+        // What ran before the first step of a sequence is looked for on ARM64 only.
+        if end.steps == 0 {
+            return Ok(none);
+        }
         // A query takes as long whatever it is for, 6 to 40 ms as measured. This takes one for each
         // call, and the rest takes more.
         if !one_function_twice(calls.iter().copied()) && self.no_unwind_left(calls)? {
@@ -1334,7 +1356,7 @@ where
         let Some(slot) = read.filter(|_| returned).map(|read| read.address) else {
             return Ok(vec![true; calls.len()]);
         };
-        let put = self.last_write(slot, calls, end)?;
+        let put = self.last(slot, "w", calls, end)?;
         // Where no call instruction put it there, the function moved its return address, and whose
         // that is cannot be told.
         if let Some(put) = &put
@@ -1367,10 +1389,119 @@ where
         Ok(true)
     }
 
-    /// The last write to `slot` before `end`, if that is not from long before `calls`.
-    fn last_write(
+    /// [`Self::left`] on ARM64, where a call instruction puts the return address in a register.
+    ///
+    /// A function that makes calls saves it on the stack first, and loads it again to return. So
+    /// this follows the one that the return went by back in time: from where it was loaded to where
+    /// it was saved, and up to the call instruction that made it. **A call returned there if that
+    /// was in the register when the call started.** If it was on the stack by then, it is from an
+    /// earlier call, and if it was not there at all, from a later one.
+    ///
+    /// Of 9,300 calls in seven recordings 6,408 had saved it, within 28 steps of their start, and
+    /// loaded it within 8 of their return. Where [`NEAR`] steps show neither that nor the call
+    /// instruction, [`Self::made_again`] may still tell.
+    fn left_on_arm64(&mut self, calls: &[&TtdCall], end: TtdPosition) -> Result<Vec<bool>, E> {
+        let place = calls[0].return_address;
+        let mut left = vec![true; calls.len()];
+        // A return can end at the first step of a sequence too: at an instruction that starts one,
+        // such as `dmb`, or where one happened to end.
+        let (mut until, mut before) = match end.steps {
+            0 => (end, self.last_sequence(calls, end)?),
+            _ => (end, self.near(end, "re")?),
+        };
+        let mut steps = before.iter().rev();
+        let arrival = steps.find(|step| step.kind == TtdAccessKind::Execute);
+        let returned = |step: &TtdMemoryAccess| {
+            crate::arm64::flow(step.value as u32, step.address) == Flow::Return
+        };
+        if !arrival.is_none_or(returned) {
+            return Ok(left);
+        }
+        loop {
+            let put = before.into_iter().rfind(|access| match access.kind {
+                TtdAccessKind::Execute => access.address == caller(place),
+                _ => is_saved(access.value, place),
+            });
+            let Some(put) = put else {
+                let again = self.made_again(calls, until)?;
+                for ((left, again), call) in left.iter_mut().zip(again).zip(calls) {
+                    *left &= again || call.start > until;
+                }
+                return Ok(left);
+            };
+            for (left, call) in left.iter_mut().zip(calls) {
+                *left &= put.start >= call.start || call.start > until;
+            }
+            if put.kind != TtdAccessKind::Read {
+                return Ok(left);
+            }
+            let Some(saved) = self.last(put.address, "w", calls, put.start)? else {
+                return Ok(left);
+            };
+            until = saved.start;
+            before = self.near(until, "re")?;
+        }
+    }
+
+    /// Which of `calls` the thread had left by `until`, since their call instruction made another
+    /// after the last unwind during them. The thread is in that one until it returns from it, unless
+    /// it changes to another stack.
+    ///
+    /// It is `false` of a call that may still have been on: in a recursion the last unwind can be of
+    /// one further down.
+    fn made_again(&mut self, calls: &[&TtdCall], until: TtdPosition) -> Result<Vec<bool>, E> {
+        let caller = caller(calls[0].return_address);
+        let made = self.last(caller, "e", calls, until)?.map(|made| made.start);
+        let again = calls.iter().map(|call| {
+            let mut unwinds = self.during(call).iter().map(|unwind| unwind.start);
+            let last = unwinds.rfind(|&start| start < until);
+            last.is_some() && last < made
+        });
+        Ok(again.collect())
+    }
+
+    /// What the thread of `calls` read and ran in its last sequence before `end`, which is the first
+    /// step of one. It is empty where that sequence has [`NEAR`] steps or more: how many is not
+    /// known then, nor what the last of them was.
+    ///
+    /// A system call is a sequence of its own. By one of those, `NtContinue`, a thread gets to where
+    /// a handler goes on, which can be right after a call.
+    fn last_sequence(
         &mut self,
-        slot: u64,
+        calls: &[&TtdCall],
+        end: TtdPosition,
+    ) -> Result<Vec<TtdMemoryAccess>, E> {
+        let thread = calls[0].unique_thread_id;
+        // Those of other threads can come between. In a recording of eight busy threads that was
+        // none or one for 170 of 192 ends, and 124 for one of them.
+        for sequence in (calls[0].start.sequence..end.sequence).rev() {
+            let [first, last] = [0, NEAR].map(|steps| TtdPosition { sequence, steps });
+            let mut ran = (self.accesses)(EVERYWHERE, first..last, "re")?;
+            ran.retain(|access| access.unique_thread_id == thread);
+            if let Some(last) = ran.last() {
+                let whole = last.start.steps + 1 < NEAR;
+                return Ok(if whole { ran } else { Vec::new() });
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// What was done in the [`NEAR`] steps before `position`, or in those of its sequence, of the
+    /// kinds that TTD's letters for them name.
+    fn near(&mut self, position: TtdPosition, kinds: &str) -> Result<Vec<TtdMemoryAccess>, E> {
+        let from = back(position, NEAR);
+        if from == position {
+            return Ok(Vec::new());
+        }
+        (self.accesses)(EVERYWHERE, from..position, kinds)
+    }
+
+    /// The last access of `kind` that the thread of `calls` made to `address` before `end`, if that
+    /// is not from long before them.
+    fn last(
+        &mut self,
+        address: u64,
+        kind: &str,
         calls: &[&TtdCall],
         end: TtdPosition,
     ) -> Result<Option<TtdMemoryAccess>, E> {
@@ -1380,8 +1511,10 @@ where
             before = before.saturating_sub(further);
             let from = back(calls[before].start, NEAR);
             if from < to {
-                let written = (self.accesses)(slot..slot.saturating_add(1), from..to, "w")?;
-                if let Some(last) = written.into_iter().next_back() {
+                let found = (self.accesses)(address..address.saturating_add(1), from..to, kind)?;
+                let thread = calls[before].unique_thread_id;
+                let mut found = found.into_iter();
+                if let Some(last) = found.rfind(|access| access.unique_thread_id == thread) {
                     return Ok(Some(last));
                 }
                 to = from;
@@ -1401,11 +1534,7 @@ where
     /// takes a seek, and with one the session loses the event it stopped at and the frame that was
     /// chosen.
     fn slot(&mut self, call: &TtdCall) -> Result<Option<u64>, E> {
-        let from = back(call.start, NEAR);
-        if from == call.start {
-            return Ok(None);
-        }
-        let before = (self.accesses)(EVERYWHERE, from..call.start, "rw")?;
+        let before = self.near(call.start, "rw")?;
         let mut touched = HashSet::new();
         let put = before.iter().rev().find(|access| {
             touched.insert(access.address) && puts_return_address(access, call.return_address)
@@ -1577,25 +1706,28 @@ impl DebugEngine {
     /// What a call was passed and returned is TTD's account of it, less what is not so: see
     /// [`TtdCall`]. TTD is not asked for an integer of 16 bytes, because that ends the process.
     ///
-    /// **A call that an exception or a `longjmp` left has no end, and returned nothing**, on x64
-    /// and x86. TTD ends a call where its thread next comes to the return address, and so gives one
-    /// of those the return of another call from the same place. This goes over the calls that share
-    /// an end with another of the same function, and those during which Windows' own unwinder ran
-    /// (`RtlUnwindEx`, or `RtlUnwind` on x86), and takes back the ends that are not the call's.
-    /// Measured 2027-01-01 with the same dbgeng and TTD as the rest;
-    /// `examples/ttd_ends_probe.rs` is the record.
+    /// **A call that an exception or a `longjmp` left has no end, and returned nothing.** TTD ends a
+    /// call where its thread next comes to the return address, and so gives one of those the return
+    /// of another call from the same place. This goes over the calls that share an end with another
+    /// of the same function, and those during which Windows' own unwinder ran (`RtlUnwindEx`, or
+    /// `RtlUnwind` on x86), and takes back the ends that are not the call's. Measured 2027-01-01
+    /// with the same dbgeng and TTD as the rest, and on ARM64 the day after with dbgeng
+    /// 10.0.29617.1000 and TTD 1.11.610.0; `examples/ttd_ends_probe.rs` is the record.
     ///
     /// * **It takes time where a program throws a lot**: a query for each call that was still there
-    ///   afterwards, and about three for each that was not. One took 6 to 40 ms. `timeout_ms`
-    ///   covers those. Where it runs out, the listing ends before the first call that was still to
-    ///   be looked at.
+    ///   afterwards, and about three for each that was not. One took 6 to 40 ms. On ARM64 it is one
+    ///   to five for either, of 11 to 104 ms. Where the end is at the first step of a sequence, each
+    ///   sequence that other threads had since the thread's last takes one more. `timeout_ms` covers
+    ///   those. Where it runs out, the listing ends before the first call that was still to be looked
+    ///   at.
     /// * **A call that was left in another way can keep the end TTD gave it**, such as by a switch
     ///   of fibers, or on x86 by a `longjmp` with no handler on its way. It loses that only where
     ///   the call that did return there is listed as well, and is of the same function.
-    /// * **So can one where it is not clear whose return that was**: at the first step of a
-    ///   sequence, by a return address that was moved, or where another function was called, and
-    ///   jumped to this one more than 32 steps later.
-    /// * On ARM64, each call has the end that TTD gives it.
+    /// * **So can one where it is not clear whose return that was.** On x64 and x86 that is at the
+    ///   first step of a sequence, by a return address that was moved, or where another function was
+    ///   called, and jumped to this one more than 32 steps later. On ARM64 it is where the thread
+    ///   caught something after the last call from that place, and what it ran last before the return
+    ///   does not show where the return address was from.
     ///
     /// **Listing a call of a 32-bit program can end this process**, when the function takes long
     /// structures by value.
@@ -1686,6 +1818,7 @@ impl DebugEngine {
             thread.or_default().push(Unwind { start, frame });
         }
         let mut check = EndCheck {
+            set: self.instruction_set(),
             unwinds,
             accesses: |addresses, positions: std::ops::Range<TtdPosition>, kinds: &str| match self
                 .accesses_in(addresses, positions, kinds, &mut *stop)
@@ -3180,7 +3313,7 @@ mod tests {
             (Write, 5, 0x2001, false),
             (Read, 5, 0x2000, false),
         ] {
-            let mut thread = Thread::new(1, false);
+            let mut thread = Thread::new(1, Kind::X64);
             thread.access(kind, 0x9000, 8, value);
             thread.step(0x2000 - before, 2, 0xd0ff);
             let access = thread.accesses.iter().find(|it| it.address == 0x9000);
@@ -3193,8 +3326,10 @@ mod tests {
     struct Live {
         /// Which of [`Thread::calls`] it is: two where the function jumped to another.
         calls: Vec<usize>,
-        /// Where its return address is.
+        /// Where its return address is. On ARM64, where the stack pointer was when it started.
         slot: u64,
+        /// On ARM64, where it has saved its return address. Until then that is in a register.
+        saved: Option<u64>,
     }
 
     /// What is true of a made-up call, and how far TTD has got with it.
@@ -3204,11 +3339,47 @@ mod tests {
         given_up: bool,
     }
 
+    /// What the functions of a made-up program are like.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Kind {
+        X64,
+        X86,
+        /// For ARM64, and each saves its return address as it starts, signed.
+        Saves,
+        /// For ARM64, and one saves it only when it has to, which is before it calls another.
+        Leaves,
+    }
+
+    const KINDS: [Kind; 4] = [Kind::X64, Kind::X86, Kind::Saves, Kind::Leaves];
+
+    impl Kind {
+        fn set(self) -> InstructionSet {
+            match self {
+                Self::X64 => InstructionSet::Amd64,
+                Self::X86 => InstructionSet::X86,
+                Self::Saves | Self::Leaves => InstructionSet::Arm64,
+            }
+        }
+
+        fn arm64(self) -> bool {
+            self.set() == InstructionSet::Arm64
+        }
+
+        /// The one of these that is for it. The first is for both x64 and x86.
+        fn of<T>(self, x64: T, saves: T, leaves: T) -> T {
+            match self {
+                Self::X64 | Self::X86 => x64,
+                Self::Saves => saves,
+                Self::Leaves => leaves,
+            }
+        }
+    }
+
     /// A made-up thread and its recording. It knows which of its calls returned and when, and gives
     /// them the ends that TTD would.
     struct Thread {
         id: u32,
-        x86: bool,
+        kind: Kind,
         at: TtdPosition,
         stack: u64,
         live: Vec<Live>,
@@ -3218,6 +3389,8 @@ mod tests {
         accesses: Vec<TtdMemoryAccess>,
         /// How many steps a call takes from its instruction to the function, or [`AWAY`].
         way: u64,
+        /// Whether a fence is after each call, so that a sequence starts there.
+        fence: bool,
     }
 
     /// Where an exception's handler is called from, where that calls the function which calls the
@@ -3232,10 +3405,10 @@ mod tests {
 
     impl Thread {
         /// One that is in a first function, which it does not leave.
-        fn new(id: u32, x86: bool) -> Self {
+        fn new(id: u32, kind: Kind) -> Self {
             let mut thread = Self {
                 id,
-                x86,
+                kind,
                 at: TtdPosition {
                     sequence: u64::from(id),
                     steps: 0,
@@ -3247,13 +3420,19 @@ mod tests {
                 unwinds: Vec::new(),
                 accesses: Vec::new(),
                 way: 0,
+                fence: false,
             };
             thread.call(0x1000, 0x1800);
             thread
         }
 
         fn pointer(&self) -> u64 {
-            if self.x86 { 4 } else { 8 }
+            if self.kind == Kind::X86 { 4 } else { 8 }
+        }
+
+        /// How much of the stack a call instruction takes.
+        fn taken(&self) -> u64 {
+            if self.kind.arm64() { 0 } else { self.pointer() }
         }
 
         /// Has the instruction it is at read, write or execute something.
@@ -3280,12 +3459,53 @@ mod tests {
             self.at.steps += 1;
         }
 
+        /// Runs the instruction at `address`, of these bytes and how many they are, or on ARM64 of
+        /// this word.
+        fn runs(&mut self, address: u64, (bytes, size): (u64, u64), word: u64) {
+            if self.kind.arm64() {
+                self.step(address, 4, word);
+            } else {
+                self.step(address, size, bytes);
+            }
+        }
+
         /// Writes over what is free of the stack, a slot to each step.
         fn work(&mut self, steps: u64) {
             for step in 1..=steps {
                 let free = self.stack - step * self.pointer();
                 self.access(TtdAccessKind::Write, free, self.pointer(), 0x5a5a);
-                self.step(0x6000, 3, 0x89);
+                self.runs(0x6000, (0x89, 3), 0xf800_0fe0);
+            }
+        }
+
+        /// The return address of the function it is in.
+        fn place(&self) -> u64 {
+            self.calls[self.live.last().unwrap().calls[0]].return_address
+        }
+
+        /// The same as it is where the function saves it.
+        fn signed(&self) -> u64 {
+            self.place() | self.kind.of(0, 0x00a5_8000_0000_0000, 0)
+        }
+
+        /// On ARM64, has the function it is in save its return address, unless it has.
+        fn saves(&mut self) {
+            let Some(Live { slot, saved, .. }) = self.live.last() else {
+                return;
+            };
+            if self.kind.arm64() && saved.is_none() {
+                let at = slot - 0x10;
+                self.access(TtdAccessKind::Write, at, 8, self.signed());
+                self.step(0x6a00, 4, 0xa9bd_7bfd);
+                self.live.last_mut().unwrap().saved = Some(at);
+            }
+        }
+
+        /// On ARM64, has it load what it saved.
+        fn loads(&mut self) {
+            if let Some(at) = self.live.last_mut().unwrap().saved.take() {
+                self.access(TtdAccessKind::Read, at, 8, self.signed());
+                self.step(0x6b00, 4, 0xa8c3_7bfd);
             }
         }
 
@@ -3293,6 +3513,13 @@ mod tests {
         fn next_sequence(&mut self) {
             self.at.sequence += 2;
             self.at.steps = 0;
+        }
+
+        /// Comes to the instruction after a call.
+        fn lands(&mut self) {
+            if self.fence && self.at.steps > 0 {
+                self.next_sequence();
+            }
         }
 
         /// Starts a function, which has its return address at `slot`.
@@ -3319,34 +3546,49 @@ mod tests {
 
         /// Calls `function` with something on the stack, to return to `place`.
         fn call(&mut self, place: u64, function: u64) -> usize {
+            self.saves();
             self.access(TtdAccessKind::Write, self.stack, self.pointer(), 0x7777);
-            self.step(place - 8, 3, 0x89);
-            let slot = self.stack - self.pointer();
-            self.access(TtdAccessKind::Write, slot, self.pointer(), place);
-            self.step(place - 5, 5, 0xe8);
+            self.runs(place - 8, (0x89, 3), 0xf900_03e0);
+            let slot = self.stack - self.taken();
+            if self.kind.arm64() {
+                self.step(place - 4, 4, 0x9400_0400);
+            } else {
+                self.access(TtdAccessKind::Write, slot, self.pointer(), place);
+                self.step(place - 5, 5, 0xe8);
+            }
             if self.way == AWAY {
                 self.next_sequence();
             } else {
                 for _ in 0..self.way {
                     // A thunk reads where to go.
                     self.access(TtdAccessKind::Read, 0x6800, self.pointer(), function);
-                    self.step(0x6500, 6, 0x25ff);
+                    self.runs(0x6500, (0x25ff, 6), 0xf940_0210);
                 }
             }
             let call = self.starts(function, place, slot);
             let calls = vec![call];
-            self.live.push(Live { calls, slot });
+            self.live.push(Live {
+                calls,
+                slot,
+                saved: None,
+            });
             self.stack = slot - 0x30;
+            if self.kind == Kind::Saves {
+                self.saves();
+            }
             call
         }
 
         /// Jumps from the function just called to another, as one of `kernel32`'s does.
         fn jump(&mut self, function: u64) -> usize {
-            self.step(0x6100, 6, 0x25ff);
-            let Live { calls, slot } = self.live.last().unwrap();
-            let place = self.calls[calls[0]].return_address;
-            let call = self.starts(function, place, *slot);
+            self.loads();
+            self.runs(0x6100, (0x25ff, 6), 0x1400_0400);
+            let slot = self.live.last().unwrap().slot;
+            let call = self.starts(function, self.place(), slot);
             self.live.last_mut().unwrap().calls.push(call);
+            if self.kind == Kind::Saves {
+                self.saves();
+            }
             call
         }
 
@@ -3356,17 +3598,34 @@ mod tests {
 
         /// Returns from the last call by way of `slot`, to where the function moved the address.
         fn returns_by(&mut self, slot: u64) {
-            let Live { calls, slot: own } = self.live.pop().unwrap();
-            let place = self.calls[calls[0]].return_address;
-            if slot != own {
-                self.access(TtdAccessKind::Write, slot, self.pointer(), place);
-                self.step(0x6200, 1, 0x51);
+            let (own, place) = (self.live.last().unwrap().slot, self.place());
+            if self.kind.arm64() {
+                if slot != own {
+                    self.saves();
+                    self.loads();
+                    self.access(TtdAccessKind::Write, slot, 8, place);
+                    self.step(0x6200, 4, 0xf900_07fe);
+                    self.live.last_mut().unwrap().saved = Some(slot);
+                }
+                self.loads();
+                self.step(0x6300, 4, 0xd65f_03c0);
+            } else {
+                if slot != own {
+                    self.access(TtdAccessKind::Write, slot, self.pointer(), place);
+                    self.step(0x6200, 1, 0x51);
+                }
+                self.access(TtdAccessKind::Read, slot, self.pointer(), place);
+                // `repz ret`, or `rex.W ret`.
+                let bytes = if self.kind == Kind::X86 {
+                    0xc3f3
+                } else {
+                    0xc348
+                };
+                self.step(0x6300, 2, bytes);
             }
-            self.access(TtdAccessKind::Read, slot, self.pointer(), place);
-            // `repz ret`, or `rex.W ret`.
-            self.step(0x6300, 2, if self.x86 { 0xc3f3 } else { 0xc348 });
-            self.stack = own + self.pointer();
-            for call in calls {
+            self.lands();
+            self.stack = own + self.taken();
+            for call in self.live.pop().unwrap().calls {
                 self.truth[call].returned = Some(self.at);
             }
             self.arrives(place);
@@ -3388,7 +3647,7 @@ mod tests {
 
         /// The frame of the function that made the first call after `stay` of them.
         fn frame(&self, stay: usize) -> u64 {
-            self.live[stay].slot + self.pointer()
+            self.live[stay].slot + self.taken()
         }
 
         /// Calls the unwinder, to leave all but the first `stay` calls. As it does, it takes longer
@@ -3409,6 +3668,17 @@ mod tests {
         /// The same, but a `__finally` block that the unwinder runs on the way returns from a
         /// function further down, so that the first `stay` calls are left.
         fn raises_and_stays(&mut self, caught: usize, stay: usize, place: u64) {
+            let arm64 = self.kind.arm64();
+            if arm64 {
+                // Windows has the thread go on in a function that nothing called, and the one that
+                // it was in may not have saved its return address.
+                self.next_sequence();
+                self.live.push(Live {
+                    calls: Vec::new(),
+                    slot: self.stack,
+                    saved: Some(0),
+                });
+            }
             self.stack -= 0x40;
             // A handler that does not want it, and one that does.
             self.call(DISPATCH, 0x7800);
@@ -3416,27 +3686,41 @@ mod tests {
             self.call(DISPATCH, 0x7800);
             self.call(HANDLE, 0x7900);
             self.unwinds(caught);
-            if self.x86 && caught == stay {
+            if self.kind == Kind::X86 && caught == stay {
                 // The unwinder comes back there, and so does its caller.
                 self.returns();
                 self.returns();
-            } else if caught != stay && !self.x86 {
+            } else if caught != stay && self.kind != Kind::X86 {
                 self.unwinds(stay);
             }
-            self.goes_on(stay, place);
+            if arm64 {
+                // `svc`, for `NtContinue`.
+                self.next_sequence();
+                self.step(0x6400, 4, 0xd400_0861);
+                self.next_sequence();
+                self.goes_on_at(stay, place);
+            } else {
+                self.goes_on(stay, place);
+            }
         }
 
         /// Goes on at `place` with the first `stay` calls left.
         fn goes_on(&mut self, stay: usize, place: u64) {
+            if self.kind == Kind::X64 {
+                // It is an `iretq`, which has read the address, as a return has.
+                self.access(TtdAccessKind::Read, self.frame(stay) - 0x80, 8, place);
+                self.step(0x6400, 2, 0xcf48);
+            } else {
+                self.runs(0x6400, (0xe0ff, 2), 0xd61f_0200);
+            }
+            self.goes_on_at(stay, place);
+        }
+
+        /// The same, by what has just run.
+        fn goes_on_at(&mut self, stay: usize, place: u64) {
+            self.lands();
             self.stack = self.frame(stay);
             self.live.truncate(stay);
-            if self.x86 {
-                self.step(0x6400, 2, 0xe0ff);
-            } else {
-                // It is an `iretq`, which has read the address, as a return has.
-                self.access(TtdAccessKind::Read, self.stack - 0x80, 8, place);
-                self.step(0x6400, 2, 0xcf48);
-            }
             self.arrives(place);
             self.work(1);
         }
@@ -3468,6 +3752,7 @@ mod tests {
         let mut asked = 0;
         let unwinds = threads.iter().map(|it| (it.id, it.unwinds.clone()));
         let mut check = EndCheck {
+            set: threads[0].kind.set(),
             unwinds: unwinds.collect(),
             accesses: |addresses: std::ops::Range<u64>,
                        positions: std::ops::Range<TtdPosition>,
@@ -3495,19 +3780,20 @@ mod tests {
 
     #[test]
     fn test_a_call_that_an_exception_left_has_no_end() {
-        for x86 in [false, true] {
+        for kind in KINDS {
             // Another from the same place returned, both by way of a thunk.
-            let mut thread = Thread::new(1, x86);
+            let mut thread = Thread::new(1, kind);
             thread.way = 2;
             let left = thread.call(0x2000, 0x3000);
             thread.raises(1, ELSEWHERE);
             let next = thread.call(0x2000, 0x3000);
             thread.returns();
             assert_eq!(thread.calls[left].end, thread.calls[next].end);
-            assert_eq!(thread.ended(&[left, next]), (vec![false, true], 3));
+            let queries = kind.of(3, 3, 1);
+            assert_eq!(thread.ended(&[left, next]), (vec![false, true], queries));
 
             // One of another function did, so that no two calls of one have the same end.
-            let mut thread = Thread::new(1, x86);
+            let mut thread = Thread::new(1, kind);
             let left = thread.call(0x2000, 0x3100);
             thread.raises(1, ELSEWHERE);
             let next = thread.call(0x2000, 0x3000);
@@ -3515,7 +3801,7 @@ mod tests {
             assert_eq!(thread.ended(&[left, next]).0, [false, true]);
 
             // None did. The `catch` block goes on at the instruction after the call.
-            let mut thread = Thread::new(1, x86);
+            let mut thread = Thread::new(1, kind);
             let left = thread.call(0x2000, 0x3000);
             thread.raises(1, 0x2000);
             assert_eq!(thread.ended(&[left]), (vec![false], 2));
@@ -3523,7 +3809,7 @@ mod tests {
             // The one that caught it did, which had been called from there too. The way to each is
             // as short as can be, or as long as is looked back.
             for way in [0, NEAR - 1] {
-                let mut thread = Thread::new(1, x86);
+                let mut thread = Thread::new(1, kind);
                 thread.way = way;
                 let first = thread.call(0x2000, 0x3000);
                 let left = thread.call(0x2000, 0x3000);
@@ -3535,7 +3821,7 @@ mod tests {
             }
 
             // Each is of a function that another jumped to, the first from a call further down.
-            let mut thread = Thread::new(1, x86);
+            let mut thread = Thread::new(1, kind);
             thread.call(0x2000, 0x3000);
             thread.call(0x2000, 0x3000);
             let left = thread.jump(0x3800);
@@ -3545,7 +3831,7 @@ mod tests {
             assert_eq!(thread.ended(&[left, next]).0, [false, true]);
 
             // Many were left from one place, which takes fewer queries than there are of them.
-            let mut thread = Thread::new(1, x86);
+            let mut thread = Thread::new(1, kind);
             let mut calls = Vec::new();
             for _ in 0..9 {
                 calls.push(thread.call(0x2000, 0x3000));
@@ -3554,10 +3840,10 @@ mod tests {
             calls.push(thread.call(0x2000, 0x3000));
             thread.returns();
             let ended = [&[false; 9][..], &[true]].concat();
-            assert_eq!(thread.ended(&calls), (ended, 3));
+            assert_eq!(thread.ended(&calls), (ended, kind.of(3, 3, 1)));
 
             // As many were, and the call that they were all made in returned.
-            let mut thread = Thread::new(1, x86);
+            let mut thread = Thread::new(1, kind);
             let mut calls = vec![thread.call(0x2000, 0x3000)];
             for _ in 0..9 {
                 calls.push(thread.call(0x2000, 0x3000));
@@ -3565,12 +3851,12 @@ mod tests {
             }
             thread.returns();
             let ended = [&[true][..], &[false; 9]].concat();
-            assert_eq!(thread.ended(&calls), (ended, 15));
+            assert_eq!(thread.ended(&calls), (ended, kind.of(15, 6, 6)));
 
             // The call instruction is further back from where the function starts than is looked.
             // It is the next call that shows it, or that nothing returned.
             for way in [NEAR, AWAY] {
-                let mut thread = Thread::new(1, x86);
+                let mut thread = Thread::new(1, kind);
                 thread.way = way;
                 let left = thread.call(0x2000, 0x3000);
                 thread.raises(1, ELSEWHERE);
@@ -3578,7 +3864,7 @@ mod tests {
                 thread.returns();
                 assert_eq!(thread.ended(&[left, next]).0, [false, true]);
 
-                let mut thread = Thread::new(1, x86);
+                let mut thread = Thread::new(1, kind);
                 thread.way = way;
                 let left = thread.call(0x2000, 0x3000);
                 thread.raises(1, 0x2000);
@@ -3586,20 +3872,21 @@ mod tests {
             }
 
             // It was left without the unwinder, and the next call shows that.
-            let mut thread = Thread::new(1, x86);
+            let mut thread = Thread::new(1, kind);
             let left = thread.call(0x2000, 0x3000);
             thread.goes_on(1, ELSEWHERE);
             let next = thread.call(0x2000, 0x3000);
             thread.returns();
-            assert_eq!(thread.ended(&[left, next]), (vec![false, true], 3));
+            let queries = kind.of(3, 3, 1);
+            assert_eq!(thread.ended(&[left, next]), (vec![false, true], queries));
         }
     }
 
     #[test]
     fn test_a_call_that_returned_keeps_its_end() {
-        for x86 in [false, true] {
+        for kind in KINDS {
             // No exception, and a function that jumps to another: nothing is asked.
-            let mut thread = Thread::new(1, x86);
+            let mut thread = Thread::new(1, kind);
             let first = thread.call(0x2000, 0x3000);
             let second = thread.jump(0x3100);
             thread.returns();
@@ -3609,14 +3896,17 @@ mod tests {
             // It jumps to itself, so that both calls are of one function. It may have noted where
             // it is to return to, as what logs its caller does.
             for notes in [false, true] {
-                let mut thread = Thread::new(1, x86);
+                let mut thread = Thread::new(1, kind);
                 let first = thread.call(0x2000, 0x3000);
                 if notes {
-                    let (slot, local) = (thread.live[1].slot, thread.stack + 0x10);
-                    thread.access(TtdAccessKind::Read, slot, thread.pointer(), 0x2000);
-                    thread.step(0x6600, 5, 0x8b);
+                    let (Live { slot, saved, .. }, local) = (&thread.live[1], thread.stack + 0x10);
+                    // It is in the register where it was not saved.
+                    if let Some(from) = if kind.arm64() { *saved } else { Some(*slot) } {
+                        thread.access(TtdAccessKind::Read, from, thread.pointer(), 0x2000);
+                        thread.runs(0x6600, (0x8b, 5), 0xf940_0be8);
+                    }
                     thread.access(TtdAccessKind::Write, local, thread.pointer(), 0x2000);
-                    thread.step(0x6605, 5, 0x89);
+                    thread.runs(0x6608, (0x89, 5), 0xf900_0be8);
                 }
                 let second = thread.jump(0x3000);
                 thread.returns();
@@ -3626,7 +3916,7 @@ mod tests {
             // It jumps long after it was called, and right after a call from the same place that
             // came back, or that was left without the unwinder and written over.
             for left in [false, true] {
-                let mut thread = Thread::new(1, x86);
+                let mut thread = Thread::new(1, kind);
                 thread.call(0x2000, 0x3000);
                 thread.work(NEAR);
                 thread.call(0x2000, 0x3100);
@@ -3640,40 +3930,42 @@ mod tests {
                 assert_eq!(thread.ended(&calls).0, [true; 2], "{left}");
             }
 
-            // One was raised and caught further down. It is one query for each.
-            let mut thread = Thread::new(1, x86);
+            // One was raised and caught further down. It is one query for each, but on ARM64.
+            let mut thread = Thread::new(1, kind);
             let first = thread.call(0x2000, 0x3000);
             let second = thread.jump(0x3100);
             thread.call(0x2100, 0x3200);
             thread.raises(2, ELSEWHERE);
             thread.returns();
-            assert_eq!(thread.ended(&[first, second]), (vec![true; 2], 2));
+            let queries = kind.of(2, 5, 3);
+            assert_eq!(thread.ended(&[first, second]), (vec![true; 2], queries));
             // It may go to right where the return address is.
             thread.unwinds[0].frame = thread.truth[first].slot;
-            assert_eq!(thread.ended(&[first, second]), (vec![true; 2], 2));
+            assert_eq!(thread.ended(&[first, second]), (vec![true; 2], queries));
 
             // The unwinder itself, which comes back on x86.
             let unwinder = thread
                 .calls
                 .iter()
                 .position(|it| it.function_address == 0x7a00);
-            if x86 {
+            if kind == Kind::X86 {
                 assert_eq!(thread.ended(&[unwinder.unwrap()]), (vec![true], 0));
             }
 
             // It was caught before the jump, so that there is only the first one to ask about.
-            let mut thread = Thread::new(1, x86);
+            let mut thread = Thread::new(1, kind);
             let first = thread.call(0x2000, 0x3000);
             thread.call(0x2100, 0x3200);
             thread.raises(2, ELSEWHERE);
             let second = thread.jump(0x3100);
             thread.returns();
-            assert_eq!(thread.ended(&[first, second]), (vec![true; 2], 1));
+            let queries = kind.of(1, 6, 4);
+            assert_eq!(thread.ended(&[first, second]), (vec![true; 2], queries));
 
             // The function that jumps had called from the same place first, and that call came back
             // or was left. The one that it jumps to catches something too, or does not.
             for (left, catches) in [(false, true), (true, true), (true, false)] {
-                let mut thread = Thread::new(1, x86);
+                let mut thread = Thread::new(1, kind);
                 thread.call(0x2000, 0x3000);
                 let down = thread.call(0x2000, 0x3800);
                 if left {
@@ -3694,7 +3986,7 @@ mod tests {
             }
 
             // It was to be caught further up, and a `__finally` block returned on the way.
-            let mut thread = Thread::new(1, x86);
+            let mut thread = Thread::new(1, kind);
             let call = thread.call(0x2000, 0x3000);
             thread.call(0x2100, 0x3200);
             thread.raises_and_stays(1, 2, ELSEWHERE);
@@ -3702,11 +3994,11 @@ mod tests {
             assert_eq!(thread.ended(&[call]).0, [true]);
 
             // The same, with another thread making the same call meanwhile.
-            let mut thread = Thread::new(1, x86);
+            let mut thread = Thread::new(1, kind);
             let call = thread.call(0x2000, 0x3000);
             thread.call(0x2100, 0x3200);
             thread.raises_and_stays(1, 2, ELSEWHERE);
-            let mut other = Thread::new(2, x86);
+            let mut other = Thread::new(2, kind);
             other.call(0x2000, 0x3000);
             other.returns();
             thread.next_sequence();
@@ -3717,36 +4009,233 @@ mod tests {
             assert!(checked.unwrap()[0].end.is_some());
 
             // It moved its return address, after it had caught what another call from the same
-            // place was left by. That it was not the other one's is not seen.
-            let mut thread = Thread::new(1, x86);
+            // place was left by. That it was not the other one's is seen on ARM64 only.
+            let mut thread = Thread::new(1, kind);
             let first = thread.call(0x2000, 0x3000);
             let left = thread.call(0x2000, 0x3000);
             thread.raises(2, ELSEWHERE);
             thread.returns_by(thread.stack + 8);
-            assert_eq!(thread.ended(&[first, left]).0, [true; 2]);
+            assert_eq!(thread.ended(&[first, left]).0, [true, !kind.arm64()]);
 
             // One was raised and caught further down, and where the return address was cannot be
-            // told. Then it is not seen either that another call from there was left by it.
+            // told. Then it is not seen either that another call from there was left by it, but on
+            // ARM64, where that does not matter.
             for way in [NEAR, AWAY] {
-                let mut thread = Thread::new(1, x86);
+                let mut thread = Thread::new(1, kind);
                 thread.way = way;
                 let call = thread.call(0x2000, 0x3000);
                 let left = thread.call(0x2000, 0x3200);
                 thread.raises(2, ELSEWHERE);
                 thread.returns();
                 assert_eq!(thread.ended(&[call]).0, [true], "{way}");
-                assert_eq!(thread.ended(&[left]).0, [true], "{way}");
+                assert_eq!(thread.ended(&[left]).0, [!kind.arm64()], "{way}");
             }
 
-            // What came before an end at the first step of a sequence is not known.
-            let mut thread = Thread::new(1, x86);
-            let call = thread.call(0x2000, 0x3000);
+            // What came before an end at the first step of a sequence is looked for on ARM64 only.
+            let mut thread = Thread {
+                fence: true,
+                ..Thread::new(1, kind)
+            };
+            let left = thread.call(0x2000, 0x3000);
             thread.goes_on(1, ELSEWHERE);
             let next = thread.call(0x2000, 0x3000);
-            thread.stack = thread.frame(1);
+            thread.returns();
+            let ended = vec![!kind.arm64(), true];
+            assert_eq!(thread.ended(&[left, next]), (ended, kind.of(0, 4, 2)));
+        }
+    }
+
+    #[test]
+    fn test_an_end_on_arm64_is_that_of_the_call_whose_return_address_was_used() {
+        for (kind, fence) in [Kind::Saves, Kind::Leaves]
+            .map(|it| [(it, false), (it, true)])
+            .concat()
+        {
+            let new = || Thread {
+                fence,
+                ..Thread::new(1, kind)
+            };
+            // Each function saves the address and loads it before it jumps to the next, so the
+            // return went by what the first call put in the register.
+            let mut thread = new();
+            let left = thread.call(0x2000, 0x3000);
+            thread.raises(1, ELSEWHERE);
+            let mut calls = vec![left, thread.call(0x2000, 0x3000)];
+            for _ in 0..3 {
+                thread.call(0x2100, 0x3200);
+                thread.returns();
+                calls.push(thread.jump(0x3000));
+            }
+            thread.returns();
+            let ended = [&[false][..], &[true; 4]].concat();
+            assert_eq!(thread.ended(&calls).0, ended, "{fence}");
+
+            // It saves the address as late as is looked back from there, or later, and then works
+            // for as long before it returns.
+            for late in [NEAR - 1, NEAR, 3 * NEAR] {
+                let mut thread = new();
+                let left = thread.call(0x2000, 0x3000);
+                thread.raises(1, ELSEWHERE);
+                let next = thread.call(0x2000, 0x3000);
+                thread.work(late);
+                thread.saves();
+                thread.work(late);
+                thread.returns();
+                assert_eq!(
+                    thread.ended(&[left, next]).0,
+                    [false, true],
+                    "{fence} {late}"
+                );
+            }
+
+            // It caught something, and another thread made the same call after that. It loaded the
+            // address in the sequence before the return's.
+            let mut thread = new();
+            let call = thread.call(0x2000, 0x3000);
+            thread.call(0x2100, 0x3200);
+            thread.raises(2, ELSEWHERE);
+            thread.loads();
+            let mut other = Thread::new(2, kind);
+            while other.at < thread.at {
+                other.next_sequence();
+            }
+            other.call(0x2000, 0x3000);
             thread.next_sequence();
+            thread.returns();
+            let listed = vec![thread.calls[call].clone()];
+            let end = listed[0].end;
+            let (checked, _) = check(listed, &[&thread, &other], usize::MAX);
+            assert!(end.is_some() && checked.unwrap()[0].end == end, "{fence}");
+
+            // Nothing returned, and a branch went to the instruction after the call.
+            let mut thread = new();
+            let left = thread.call(0x2000, 0x3000);
+            thread.raises(1, ELSEWHERE);
+            thread.step(0x6400, 4, 0xd61f_0200);
+            thread.lands();
             thread.arrives(0x2000);
-            assert_eq!(thread.ended(&[call, next]), (vec![true; 2], 0));
+            // Every other sequence is the other thread's, if there is one.
+            assert_eq!(
+                thread.ended(&[left]),
+                (vec![false], if fence { 2 } else { 1 })
+            );
+        }
+
+        for kind in [Kind::Saves, Kind::Leaves] {
+            // It may save the address late, as it makes the same call further down, which is left.
+            let mut thread = Thread::new(1, kind);
+            let left = thread.call(0x2000, 0x3000);
+            thread.raises(1, ELSEWHERE);
+            let next = thread.call(0x2000, 0x3000);
+            thread.work(NEAR);
+            let down = thread.call(0x2000, 0x3000);
+            thread.raises(2, ELSEWHERE);
+            thread.returns();
+            let ended = thread.ended(&[left, next, down]).0;
+            assert_eq!(ended, [false, true, false]);
+
+            // It goes on after that, and jumps to another late or at once. Where that ran for longer
+            // than is looked back without saving the address, nothing tells which of the two
+            // returned, and both keep the end. The jump, what loaded the address before it and the
+            // return are steps too.
+            for (late, seen) in [(0, true), (NEAR - 3, true), (NEAR - 2, kind == Kind::Saves)] {
+                let mut thread = Thread::new(1, kind);
+                let first = thread.call(0x2000, 0x3000);
+                let left = thread.call(0x2000, 0x3000);
+                thread.raises(2, ELSEWHERE);
+                thread.jump(0x3100);
+                thread.work(late);
+                thread.returns();
+                assert_eq!(thread.ended(&[first, left]).0, [true, !seen], "{late}");
+            }
+        }
+
+        // What signs the address leaves the bits that an address has.
+        let place = 0x7ff6_0000_2000;
+        for (value, is) in [
+            (place, true),
+            (place | 0x00a5_8000_0000_0000, true),
+            (place | 0xffff_8000_0000_0000, true),
+            (place + 4, false),
+            (place ^ 0x4000_0000_0000, false),
+        ] {
+            assert_eq!(is_saved(value, place), is, "{value:#x}");
+        }
+    }
+
+    #[test]
+    fn test_an_end_on_arm64_at_the_first_step_of_a_sequence_is_told_by_the_one_before() {
+        for kind in [Kind::Saves, Kind::Leaves] {
+            let new = || Thread {
+                fence: true,
+                ..Thread::new(1, kind)
+            };
+            // The handler goes on at the instruction after the call, straight from a system call.
+            // Another thread's sequences are between, and each of them is a return.
+            let mut thread = new();
+            let left = thread.call(0x2000, 0x3000);
+            thread.raises(1, 0x2000);
+            let end = thread.calls[left].end.unwrap();
+            assert_eq!(end.steps, 0);
+            let mut other = Thread::new(2, kind);
+            while other.at.sequence < end.sequence + 1 {
+                other.step(0x6c00, 4, 0xd65f_03c0);
+                other.next_sequence();
+            }
+            let listed = vec![thread.calls[left].clone()];
+            let (checked, _) = check(listed, &[&thread, &other], usize::MAX);
+            assert_eq!(checked.unwrap()[0].end, None);
+
+            // One for a system call has the return after that, as a sequence of its own.
+            let mut thread = new();
+            let left = thread.call(0x2000, 0x3000);
+            thread.raises(1, ELSEWHERE);
+            let next = thread.call(0x2000, 0x3000);
+            thread.next_sequence();
+            thread.step(0x6d00, 4, 0xd400_0001);
+            thread.next_sequence();
+            thread.returns();
+            assert_eq!(thread.ended(&[left, next]).0, [false, true]);
+
+            // Something was unwound since the last of the calls. So what is looked at is all that
+            // ran since the handler went on, if that is short of what is looked back. What it does
+            // there, what loads the address and the return are steps too.
+            for (works, told) in [(0, true), (NEAR - 4, true), (NEAR - 3, false)] {
+                // That one was left, and the one further up returned.
+                let mut thread = new();
+                let first = thread.call(0x2000, 0x3000);
+                let left = thread.call(0x2000, 0x3000);
+                thread.raises(2, ELSEWHERE);
+                thread.work(works);
+                thread.returns();
+                assert_eq!(thread.ended(&[first, left]).0, [true, !told], "{works}");
+
+                // That one returned, and had handled an exception itself.
+                let mut thread = new();
+                let left = thread.call(0x2000, 0x3000);
+                thread.raises(1, ELSEWHERE);
+                let next = thread.call(0x2000, 0x3000);
+                thread.call(0x2100, 0x3200);
+                thread.raises(2, ELSEWHERE);
+                thread.work(works);
+                thread.returns();
+                assert_eq!(thread.ended(&[left, next]).0, [!told, true], "{works}");
+            }
+
+            // Two are on, each on a stack of its own, and the one that was called first returned.
+            for (works, told) in [(0, true), (NEAR, false)] {
+                let mut thread = new();
+                let waits = thread.call(0x2000, 0x3000);
+                let own = thread.stack;
+                thread.stack = 0x8_0000;
+                let other = thread.call(0x2000, 0x3000);
+                thread.live.truncate(2);
+                thread.stack = own;
+                thread.next_sequence();
+                thread.work(works);
+                thread.returns();
+                assert_eq!(thread.ended(&[waits, other]).0, [true, !told], "{works}");
+            }
         }
     }
 
@@ -3754,7 +4243,7 @@ mod tests {
     fn test_an_unwind_on_another_stack_does_not_take_a_call_s_end() {
         // A call waits on one stack while the thread runs on another, further up or down.
         for to in [0x8_0000, 0x18_0000] {
-            let mut thread = Thread::new(1, false);
+            let mut thread = Thread::new(1, Kind::X64);
             let waits = thread.call(0x2000, 0x3000);
             let (own, slot) = (thread.stack, thread.live[1].slot);
             thread.stack = to;
@@ -3776,7 +4265,7 @@ mod tests {
 
     #[test]
     fn test_a_check_that_is_stopped_keeps_the_calls_before_the_one_it_was_on() {
-        let mut thread = Thread::new(1, false);
+        let mut thread = Thread::new(1, Kind::X64);
         let mut left = Vec::new();
         for _ in 0..2 {
             thread.call(0x2100, 0x3100);
@@ -3794,7 +4283,7 @@ mod tests {
         }
 
         // They are asked about in the order they started, though the second ends first.
-        let mut thread = Thread::new(1, false);
+        let mut thread = Thread::new(1, Kind::X64);
         thread.call(0x2000, 0x3000);
         thread.call(0x2100, 0x3100);
         thread.raises(2, 0x2100);
@@ -3809,7 +4298,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "an hour long, and the tests above run the same code")]
     fn test_the_ends_that_are_left_are_those_that_are_true() {
         let (mut kept, mut taken) = (0, 0);
-        for seed in 1..=400 {
+        for seed in 1..=800 {
             // Numbers that are the same each time.
             let mut state: u64 = seed * 0x9e37_79b9;
             let mut pick = |below: usize| {
@@ -3818,9 +4307,15 @@ mod tests {
                 state ^= state << 17;
                 (state % below as u64) as usize
             };
-            // In one recording of four there is what cannot be told.
+            // In one recording of four there is what cannot be told on x64 and x86.
             let told = seed % 4 != 0;
-            let mut threads = [1, 2].map(|id| Thread::new(id, seed % 8 < 4));
+            let kind = KINDS[seed as usize / 4 % 4];
+            // Nor can what ended at the fence that is after each call.
+            let fence = pick(2) == 0 && (kind.arm64() || !told);
+            let mut threads = [1, 2].map(|id| Thread {
+                fence,
+                ..Thread::new(id, kind)
+            });
             for _ in 0..80 {
                 let thread = &mut threads[pick(2)];
                 let live = thread.live.len();
@@ -3849,6 +4344,9 @@ mod tests {
                         }
                         if !told || live < 7 {
                             thread.jump(0x3000 + 0x800 * pick(2) as u64);
+                            // Nor can this on ARM64: that a function which saved nothing had been
+                            // jumped to long before it returned.
+                            thread.saves();
                         }
                     }
                     10 if live > 1 && !told => thread.returns_by(thread.stack + 8),
@@ -3869,7 +4367,7 @@ mod tests {
             for (found, (call, truth)) in checked.unwrap().iter().zip(all) {
                 let end = call.end.filter(|end| truth.returned == Some(*end));
                 // One that is not the call's may be left where that cannot be told.
-                if told || end.is_some() {
+                if told || kind.arm64() || end.is_some() {
                     assert_eq!(found.end, end, "{seed}: {call:?}");
                 }
                 kept += usize::from(end.is_some());

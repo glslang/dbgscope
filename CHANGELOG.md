@@ -76,7 +76,7 @@ All notable changes to this project are documented here. The format follows
   `double` that x86 code returned. TTD gives numbers for some of those, and `TtdCall` says when they
   are wrong. `return_unread` tells a value that was not passed on from there being none. A call whose
   return TTD did not find has no `end` and no `return_value`. Nor has one that an exception or a
-  `longjmp` left, on x64 and x86: TTD gives such a call the return of another from the same place.
+  `longjmp` left: TTD gives such a call the return of another from the same place.
   TTD is not asked for an integer of 16 bytes, which ends the process.
   `examples/ttd_values_probe.rs` and `examples/ttd_ends_probe.rs` are the record.
 - `DebugEngine::write_memory` reports partial virtual writes; `write_integer_register` preserves

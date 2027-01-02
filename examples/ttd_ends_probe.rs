@@ -20,10 +20,12 @@
 //! What it said on 2027-01-01 (dbgeng 10.0.29661.1004 and TTD 1.11.617.0; recorded by TTD
 //! 1.11.584.0), on x64 and x86 alike: of 36 calls 18 returned. TTD had 26 ends, 14 of them right,
 //! and the method gave those 14. The other 4 that returned are of a recursion, and TTD has no end
-//! for them.
+//! for them. On ARM64 it said the same on 2027-01-02 (dbgeng 10.0.29617.1000 and TTD 1.11.610.0,
+//! which recorded it as well).
 //!
-//! What `ttd_calls` says of `longjmp` and of fibers was measured the same day on C++ programs,
-//! which this does not have. So was what it does with a function that ends in a jump to another.
+//! What `ttd_calls` says of `longjmp` and of fibers was measured on the same days on C++ programs,
+//! which this does not have. So was what it does with a function that ends in a jump to another,
+//! and on ARM64 with one that does not save its return address.
 
 use std::hint::black_box;
 use std::panic::catch_unwind;
