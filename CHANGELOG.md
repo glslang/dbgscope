@@ -99,6 +99,12 @@ All notable changes to this project are documented here. The format follows
   chose by address, which DbgEng drops when a process is selected. On a kernel target
   `set_current_thread_engine_id` gives the current processor with its own registers and innermost
   frame too, where `SetCurrentThreadId` leaves in force what those commands chose.
+  On a live kernel it waits until the engine is on the other processor: over a KD connection
+  `SetCurrentThreadId` only notes the move, answers success, and leaves it to the next command or
+  run. The guard restores what such a move drops as well, which is the machine type of `.effmach` and
+  the address translation of `.process /p`. And where the chosen process changes, the engine's cache
+  of a live kernel's memory is emptied. It goes by address alone, and gave one program's bytes for
+  another's.
 - `DebugEngine::implicit_thread_data_offset` and `implicit_process_data_offset` give the thread and
   the process that were chosen in place of the current ones, or `None`.
 - **`DebugEngine::ttd_position` reads a TTD replay's position typed**, as a `TtdPosition`
