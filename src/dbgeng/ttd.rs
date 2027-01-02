@@ -1236,10 +1236,17 @@ fn puts_return_address(access: &TtdMemoryAccess, place: u64) -> bool {
         && (1..=15).contains(&place.wrapping_sub(access.instruction))
 }
 
-/// Whether `value` is the address `place` as an ARM64 function may have saved it. `pacibsp` signs it
-/// in the bits above those that an address of a program has.
-fn is_saved(value: u64, place: u64) -> bool {
-    (value ^ place) << 17 == 0
+/// Whether `access` is a load of the register that an ARM64 function returns by, going by its
+/// instruction, which is in `ran` too. Of a pair of loads either will do, as one instruction saved
+/// both as well.
+///
+/// What was loaded is not compared with the return address. One that `pacibsp` signed is another
+/// number, and a function can read the same number as data, after it has loaded the register.
+fn loads_return(access: &TtdMemoryAccess, ran: &[TtdMemoryAccess]) -> bool {
+    ran.iter()
+        .filter(|step| step.kind == TtdAccessKind::Execute && step.start == access.start)
+        .map(|step| crate::arm64::decode(step.value as u32, step.address))
+        .any(|load| load.writes.iter().any(|register| register.full == "lr"))
 }
 
 /// Where the ARM64 call instruction is that returns to `place`.
@@ -1418,11 +1425,11 @@ where
             return Ok(left);
         }
         loop {
-            let put = before.into_iter().rfind(|access| match access.kind {
+            let put = before.iter().rfind(|access| match access.kind {
                 TtdAccessKind::Execute => access.address == caller(place),
-                _ => is_saved(access.value, place),
+                _ => loads_return(access, &before),
             });
-            let Some(put) = put else {
+            let Some(put) = put.cloned() else {
                 let again = self.made_again(calls, until)?;
                 for ((left, again), call) in left.iter_mut().zip(again).zip(calls) {
                     *left &= again || call.start > until;
@@ -3391,6 +3398,8 @@ mod tests {
         way: u64,
         /// Whether a fence is after each call, so that a sequence starts there.
         fence: bool,
+        /// The return address that [`Self::keeps`] kept last.
+        kept: Option<u64>,
     }
 
     /// Where an exception's handler is called from, where that calls the function which calls the
@@ -3402,6 +3411,8 @@ mod tests {
     const ELSEWHERE: u64 = 0x8000;
     /// For a function that starts in the sequence after its call's.
     const AWAY: u64 = u64::MAX;
+    /// Where a return address is kept as data.
+    const KEPT: u64 = 0x9000;
 
     impl Thread {
         /// One that is in a first function, which it does not leave.
@@ -3421,6 +3432,7 @@ mod tests {
                 accesses: Vec::new(),
                 way: 0,
                 fence: false,
+                kept: None,
             };
             thread.call(0x1000, 0x1800);
             thread
@@ -3506,6 +3518,22 @@ mod tests {
             if let Some(at) = self.live.last_mut().unwrap().saved.take() {
                 self.access(TtdAccessKind::Read, at, 8, self.signed());
                 self.step(0x6b00, 4, 0xa8c3_7bfd);
+            }
+        }
+
+        /// Has it keep its return address, as what remembers its caller does.
+        fn keeps(&mut self) {
+            self.kept = Some(self.place());
+            self.access(TtdAccessKind::Write, KEPT, self.pointer(), self.place());
+            self.runs(0x6e00, (0x89, 3), 0xf900_011e);
+        }
+
+        /// Has it load what it returns by, and then look at what was kept.
+        fn looks(&mut self) {
+            self.loads();
+            if let Some(kept) = self.kept {
+                self.access(TtdAccessKind::Read, KEPT, self.pointer(), kept);
+                self.runs(0x6e08, (0x8b, 3), 0xf940_0109);
             }
         }
 
@@ -4088,6 +4116,36 @@ mod tests {
                 );
             }
 
+            // It reads its return address last, as an earlier call or itself had kept it. Another may
+            // have been left before that, and the one that reads it may have been jumped to.
+            for (own, left, jumps) in (0..8).map(|it| (it & 1 != 0, it & 2 != 0, it & 4 != 0)) {
+                let mut thread = new();
+                thread.call(0x2000, 0x3000);
+                thread.keeps();
+                thread.returns();
+                thread.work(2 * NEAR);
+                let mut calls = Vec::new();
+                if left {
+                    calls.push(thread.call(0x2000, 0x3000));
+                    thread.raises(1, ELSEWHERE);
+                }
+                calls.push(thread.call(0x2000, 0x3000));
+                if own {
+                    thread.keeps();
+                }
+                thread.call(0x2100, 0x3200);
+                thread.raises(2, ELSEWHERE);
+                if jumps {
+                    calls.push(thread.jump(0x3100));
+                }
+                thread.looks();
+                thread.returns();
+                let returned = calls.iter().map(|&it| thread.truth[it].returned.is_some());
+                let returned: Vec<_> = returned.collect();
+                let what = format!("{fence} {own} {left} {jumps}");
+                assert_eq!(thread.ended(&calls).0, returned, "{what}");
+            }
+
             // It caught something, and another thread made the same call after that. It loaded the
             // address in the sequence before the return's.
             let mut thread = new();
@@ -4148,18 +4206,6 @@ mod tests {
                 thread.returns();
                 assert_eq!(thread.ended(&[first, left]).0, [true, !seen], "{late}");
             }
-        }
-
-        // What signs the address leaves the bits that an address has.
-        let place = 0x7ff6_0000_2000;
-        for (value, is) in [
-            (place, true),
-            (place | 0x00a5_8000_0000_0000, true),
-            (place | 0xffff_8000_0000_0000, true),
-            (place + 4, false),
-            (place ^ 0x4000_0000_0000, false),
-        ] {
-            assert_eq!(is_saved(value, place), is, "{value:#x}");
         }
     }
 
@@ -4322,11 +4368,16 @@ mod tests {
                 let place = 0x2000 + 0x100 * pick(3) as u64;
                 let on = [place, ELSEWHERE][pick(2)];
                 thread.way = [0, 2, 12, AWAY][pick(if told { 3 } else { 4 })];
-                match pick(12) {
+                match pick(13) {
                     0..=3 if live < 7 => {
                         thread.call(place, 0x3000 + 0x100 * pick(2) as u64);
                     }
-                    4 | 5 if live > 1 => thread.returns(),
+                    4 | 5 if live > 1 => {
+                        if pick(2) == 0 {
+                            thread.looks();
+                        }
+                        thread.returns();
+                    }
                     6 => {
                         // A helper that ends its caller's frame, and moves its own way back.
                         thread.call(0x2f00, 0x3900);
@@ -4350,6 +4401,7 @@ mod tests {
                         }
                     }
                     10 if live > 1 && !told => thread.returns_by(thread.stack + 8),
+                    11 if live > 1 => thread.keeps(),
                     _ => {
                         thread.work(1);
                         thread.next_sequence();
