@@ -282,9 +282,9 @@ pub struct TtdExceptionHere {
     pub thread: u32,
     /// The exception at that position, as TTD lists it.
     pub exception: Option<TtdException>,
-    /// The record of it, with its parameters. `None` where that was not found, as for a
-    /// `__fastfail`, for which the program is not given one.
-    pub record: Option<ExceptionRecord>,
+    /// The record of it, with its parameters. Without a value where that was not found, as for a
+    /// `__fastfail`, for which the program is not given one, and where something stopped the search.
+    pub record: Bounded<ExceptionRecord>,
     /// The last exception before that position.
     pub before: Option<TtdExceptionAt>,
     /// The first exception after it.
@@ -1040,6 +1040,25 @@ fn is_of(record: &ExceptionRecord, listed: &TtdException) -> bool {
         }
 }
 
+/// What was looked for without being stopped.
+fn found<T>(value: Option<T>) -> Bounded<T> {
+    Bounded {
+        value,
+        cut_short: None,
+    }
+}
+
+/// What is left, for the record of an exception, of a bound of `timeout_ms` after `spent`: a second
+/// at least. Zero is no bound.
+fn left_for_a_record(timeout_ms: u32, spent: Duration) -> u32 {
+    const LEAST: Duration = Duration::from_secs(1);
+    if timeout_ms == 0 {
+        return 0;
+    }
+    let left = Duration::from_millis(u64::from(timeout_ms)).saturating_sub(spent);
+    left.max(LEAST).as_millis() as u32
+}
+
 /// The number in `bytes`, the first of them lowest.
 fn number(bytes: &[u8]) -> u64 {
     let bytes = bytes.iter().rev();
@@ -1395,6 +1414,20 @@ where
     }
 }
 
+/// Whether the functions that `pattern` names can be in `module`.
+///
+/// What follows a wildcard in the module's part is not looked at, so this can be true of a module
+/// that the pattern does not match. A pattern with no module's part is looked for in all of them.
+fn can_be_in(pattern: &str, module: &str) -> bool {
+    let named = pattern.split_once('!').map_or("*", |(named, _)| named);
+    match named.find(['*', '?', '[']) {
+        Some(at) => module
+            .get(..at)
+            .is_some_and(|start| start.eq_ignore_ascii_case(&named[..at])),
+        None => named.eq_ignore_ascii_case(module),
+    }
+}
+
 /// Whether two of `calls` are of the same function.
 fn one_function_twice<'a>(mut calls: impl Iterator<Item = &'a TtdCall>) -> bool {
     let mut functions = HashSet::new();
@@ -1416,19 +1449,25 @@ impl DebugEngine {
     /// Runs a listing query under a bound: `query` produces the collection, the walk keeps the
     /// first `limit` records, has `settle` go over them, and counts the rest.
     ///
-    /// **Bounded by the walk alone**, which checks the clock and the host's request before each
-    /// item, the move `read_memory_bounded` makes between chunks. So a query outlives its bound by
-    /// the call it is in when that runs out. The longest is the first `GetNext`, which is where the
-    /// model runs the query.
+    /// **`names` are what the query asks for by name, and the symbols of their modules are asked for
+    /// before it.** The engine can wait for a symbol server to send them. A break ends that wait
+    /// here, and none would once TTD has the query.
+    ///
+    /// **The query is bounded by the walk alone**, which checks the clock and the host's request
+    /// before each item, the move `read_memory_bounded` makes between chunks. So it outlives its
+    /// bound by the call it is in when that runs out. The longest is the first `GetNext`, which is
+    /// where the model runs the query.
     ///
     /// **No break is let through to TTD**, because none was seen to stop it and one can end the
     /// process. Measured 2027-01-01 on TTD 1.11.617.0: a search for memory accesses took 2.0 s to
     /// its first item with breaks from 30 ms on, and 2.0 s with none, and a longer one 5.1 s and
     /// 5.6 s. And where TTD looks for the functions a pattern names, a break became an exception
     /// that nothing caught.
+    #[allow(clippy::too_many_arguments)]
     fn ttd_listing<T>(
         &self,
         what: &'static str,
+        names: &[&str],
         timeout_ms: u32,
         limit: usize,
         query: impl FnOnce(&Self) -> windows::core::Result<IModelObject>,
@@ -1437,9 +1476,18 @@ impl DebugEngine {
     ) -> Result<TtdListing<T>, DbgEngError> {
         self.require_replay()?;
         let operation = self.begin_operation();
-        let _held = self.hold_breaks();
         let bound = Duration::from_millis(u64::from(timeout_ms));
         let started = Instant::now();
+        let cut_short = self.ask_for_symbols_of(names, &operation, timeout_ms);
+        if cut_short.is_some() {
+            return Ok(TtdListing {
+                records: Vec::new(),
+                total: 0,
+                complete: false,
+                cut_short,
+            });
+        }
+        let _held = self.hold_breaks();
         let mut past_deadline = false;
         let (records, total, walked) = match query(self).and_then(|c| iterator_of(&c)) {
             Ok(iterator) => collect_listing(
@@ -1474,6 +1522,46 @@ impl DebugEngine {
                 source,
             }),
         }
+    }
+
+    /// Has the engine ask for the symbols of each module that `names` are in, where it has not yet,
+    /// and answers what cut that short.
+    ///
+    /// By the module's address, because a name is looked for among all of a module's symbols:
+    /// 130 ms in a `kernelbase` with 132,654 of them, and 0.1 ms by address (measured 2027-01-01).
+    fn ask_for_symbols_of(
+        &self,
+        names: &[&str],
+        operation: &Operation<'_>,
+        timeout_ms: u32,
+    ) -> Option<Interruption> {
+        if names.is_empty() {
+            return None;
+        }
+        let mut modules = self.modules().unwrap_or_default();
+        modules.retain(|module| {
+            module.symbols == SymbolKind::Deferred
+                && names.iter().any(|name| can_be_in(name, &module.name))
+        });
+        if modules.is_empty() {
+            return None;
+        }
+        let watchdog = self.break_after(timeout_ms);
+        for module in modules {
+            let expired = watchdog
+                .as_ref()
+                .is_some_and(|watchdog| watchdog.fired.load(Ordering::SeqCst));
+            if expired || operation.break_requested() {
+                break;
+            }
+            let _ = self.symbol_for(module.base);
+        }
+        let by_watchdog = watchdog.is_some_and(Watchdog::disarm);
+        let cut_short = operation.cut_short_by(by_watchdog, timeout_ms);
+        if cut_short.is_some() {
+            let _ = self.interrupted();
+        }
+        cut_short
     }
 
     /// Every call to the functions `patterns` name, across the whole recording:
@@ -1527,16 +1615,18 @@ impl DebugEngine {
         }
         let set = self.instruction_set();
         let unwinder = unwinder(set);
+        let names: Vec<&str> = patterns.iter().copied().chain(unwinder).collect();
         let declared = RefCell::new(HashMap::new());
         self.ttd_listing(
             "querying TTD calls",
+            &names,
             timeout_ms,
             limit,
             |engine| {
                 // TTD goes over the recording for a query, and keeps what it found for each
                 // function. Asked for the unwinder's runs with the rest, it finds both at once.
-                if let Some(unwinder) = unwinder {
-                    let _ = engine.calls_of(&[patterns, &[unwinder]].concat());
+                if unwinder.is_some() {
+                    let _ = engine.calls_of(&names);
                 }
                 engine.calls_of(patterns)
             },
@@ -1630,6 +1720,7 @@ impl DebugEngine {
         let letters = access.letters();
         self.ttd_listing(
             "querying TTD memory accesses",
+            &[],
             timeout_ms,
             limit,
             |engine| {
@@ -1655,6 +1746,7 @@ impl DebugEngine {
     ) -> Result<TtdListing<TtdEvent>, DbgEngError> {
         self.ttd_listing(
             "listing TTD events",
+            &[],
             timeout_ms,
             limit,
             |engine| model_key(&engine.ttd_root("@$curprocess.TTD")?, "Events"),
@@ -1669,13 +1761,17 @@ impl DebugEngine {
     /// engine's last event is a breakpoint without parameters, `0x80000003`, at whatever
     /// instruction the replay came to. So it is after [`Self::ttd_excursion`].
     ///
-    /// Which exception it is comes from [`Self::ttd_events`], which `timeout_ms` is the bound of.
-    /// Its parameters are not in that list, and are read where the program has them:
+    /// Which exception it is comes from [`Self::ttd_events`]. Its parameters are not in that list, and
+    /// are read where the program has them:
     ///
     /// * for one that it raised, in the record it passed to `RtlRaiseException`. The address is then
     ///   the one that function returns to, as in the record that a handler is given;
     /// * for any other, in the record that Windows put on its stack, one step on. This moves the
     ///   replay there and back, unless the engine's last event is this exception and has them.
+    ///
+    /// `timeout_ms` is the bound of both, and zero is none. The engine can wait for symbols while the
+    /// record is looked for. That has what is left of the time, or a second where less is left: without
+    /// a wait it took 40 ms at most.
     ///
     /// **What an access violation's parameters say is the recorder's, and can be wrong.** It put a
     /// write to `0x1234` down as a read of `0x1220`. Of what there is no access to, it had most
@@ -1683,17 +1779,21 @@ impl DebugEngine {
     /// to do is in its operands and the registers, which are those it started with.
     ///
     /// Measured 2027-01-01 on x64 and x86 (dbgeng 10.0.29661.1004, TTD 1.11.617.0, recorded by TTD
-    /// 1.11.584.0); `examples/ttd_exceptions_probe.rs` is the record. Nothing of it was measured on
-    /// ARM64.
+    /// 1.11.584.0); `examples/ttd_exceptions_probe.rs` is the record. On ARM64 it found the record of
+    /// each of 55 exceptions as well, and the recorder had a write as a read there too (2027-01-02,
+    /// dbgeng 10.0.29617.1000, TTD 1.11.610.0).
     pub fn ttd_exception(&self, timeout_ms: u32) -> Result<TtdExceptionHere, DbgEngError> {
+        let begun = Instant::now();
         self.require_replay()?;
         self.on_replay_thread(|engine| {
             let position = engine.require_replay()?;
             let listing = engine.ttd_events(usize::MAX, timeout_ms)?;
             let (before, exception, after) = exceptions_around(&listing.records, position);
             let record = match &exception {
-                Some(listed) => engine.record_of(listed, position)?,
-                None => None,
+                Some(listed) => engine.record_of(listed, position, || {
+                    left_for_a_record(timeout_ms, begun.elapsed())
+                })?,
+                None => found(None),
             };
             Ok(TtdExceptionHere {
                 position,
@@ -1707,32 +1807,51 @@ impl DebugEngine {
         })
     }
 
-    /// The record of `listed`, which the replay is at, with its thread chosen.
+    /// The record of `listed`, which the replay is at, with its thread chosen. `left` is the bound of
+    /// what comes next, in ms.
     fn record_of(
         &self,
         listed: &TtdException,
         position: TtdPosition,
-    ) -> Result<Option<ExceptionRecord>, DbgEngError> {
+        left: impl Fn() -> u32,
+    ) -> Result<Bounded<ExceptionRecord>, DbgEngError> {
         let set = self.instruction_set();
         let Some(width) = pointer_width(set) else {
-            return Ok(None);
+            return Ok(found(None));
         };
-        if let Some(raised) = self.raised_record(listed, set, width) {
-            return Ok(Some(raised));
+        let raised =
+            self.bounded_symbol_call(left(), || Ok(self.raised_record(listed, set, width)))?;
+        let (record, cut_short) = (raised.value.flatten(), raised.cut_short);
+        if record.is_some() || cut_short.is_some() {
+            return Ok(Bounded {
+                value: record,
+                cut_short,
+            });
         }
         // Without parameters it says no more than `listed` does, and after a seek it is made up.
         let told = self.last_event()?.and_then(|event| event.exception);
         let told = told.filter(|told| is_of(told, listed) && !told.parameters.is_empty());
         if told.is_some() {
-            return Ok(told);
+            return Ok(found(told));
         }
-        let (given, landing) =
-            self.ttd_excursion(|engine| engine.given_record(listed, position, set, width))?;
-        match landing {
-            ReplayLanding::Rewound { .. } => given,
-            ReplayLanding::NotRewound { left_at, .. } => Err(DbgEngError::TtdSeekMissed {
+        let (given, landing, cut_short) = self.excursion(left(), |engine, _| {
+            engine.given_record(listed, position, set, width)
+        })?;
+        if let ReplayLanding::NotRewound { left_at, .. } = landing {
+            return Err(DbgEngError::TtdSeekMissed {
                 asked: position,
                 arrived: left_at,
+            });
+        }
+        match given {
+            // A seek that was broken into fails.
+            Err(_) if cut_short.is_some() => Ok(Bounded {
+                value: None,
+                cut_short,
+            }),
+            given => Ok(Bounded {
+                value: given?,
+                cut_short,
             }),
         }
     }
@@ -1975,8 +2094,12 @@ impl DebugEngine {
     /// positions, and for one that is there, it showed what was read every time. So a caller that
     /// reads memory where a miss came to seeks away first, and then there.
     ///
+    /// **It has no bound.** The engine can ask a symbol server for a module's symbols where the
+    /// replay lands. A break ends that, and then this fails, though the replay can stand at
+    /// `position`.
+    ///
     /// This moves the replay, which a caller usually wants undone: [`Self::ttd_excursion`] is the
-    /// form that puts it back.
+    /// form that puts it back, and that bounds it.
     pub fn ttd_seek(&self, position: TtdPosition) -> Result<(), DbgEngError> {
         self.require_replay()?;
         let seek = || -> windows::core::Result<()> {
@@ -2002,8 +2125,9 @@ impl DebugEngine {
         }
     }
 
-    /// Runs `body`, then puts the replay back where it was — position and current thread — and
-    /// says whether it got there. The thread and the frame that were chosen are chosen again.
+    /// Runs `body`, which is given the replay's position, then puts the replay back where it was —
+    /// position and current thread — and says whether it got there. The thread and the frame that
+    /// were chosen are chosen again.
     ///
     /// **The exception that a run or a step stopped at is lost**, from [`Self::last_event`] and from
     /// `.lastevent`. [`Self::ttd_exception`] finds it again.
@@ -2011,21 +2135,46 @@ impl DebugEngine {
     /// The travel back is [`ReplayLanding`]'s, the same confirmed `SeekTo` the bounded run paths
     /// use, so `Rewound` means both were read back and matched. Refused up front when the replay's
     /// position cannot be read, because there would be nowhere to put it back to.
+    ///
+    /// Once `timeout_ms` has passed, what `body` has under way is broken into, and again every 200
+    /// ms until it returns. Zero is no bound. `body` has to look at the clock itself, before each
+    /// call and after it: one that was broken into can fail, or give less than is there. A host's
+    /// break is the same to it. The travel back is not under that bound, and has one of its own.
     pub fn ttd_excursion<R>(
         &self,
-        body: impl FnOnce(&Self) -> R,
+        timeout_ms: u32,
+        body: impl FnOnce(&Self, TtdPosition) -> R,
     ) -> Result<(R, ReplayLanding), DbgEngError> {
-        self.require_replay()?;
-        let mark = self.replay_mark();
-        if !matches!(mark, ReplayMark::Read { .. }) {
-            return Err(DbgEngError::Context {
-                operation: "marking the replay's position before an excursion".into(),
-                source: windows::core::Error::from_hresult(E_UNEXPECTED),
-            });
-        }
-        let result = body(self);
-        let landing = self.rewind_replay(mark).ok_or(DbgEngError::NotAReplay)?;
+        let (result, landing, _) = self.excursion(timeout_ms, body)?;
         Ok((result, landing))
+    }
+
+    /// [`Self::ttd_excursion`], and what `body` was broken into for.
+    fn excursion<R>(
+        &self,
+        timeout_ms: u32,
+        body: impl FnOnce(&Self, TtdPosition) -> R,
+    ) -> Result<(R, ReplayLanding, Option<Interruption>), DbgEngError> {
+        let operation = self.begin_operation();
+        self.refuse_without_a_debuggee()?;
+        let mark = self.replay_mark();
+        let here = match &mark {
+            ReplayMark::Read { position, .. } => *position,
+            ReplayMark::NotAReplay => return Err(DbgEngError::NotAReplay),
+            ReplayMark::Unread => {
+                return Err(DbgEngError::Context {
+                    operation: "marking the replay's position before an excursion".into(),
+                    source: windows::core::Error::from_hresult(E_UNEXPECTED),
+                });
+            }
+        };
+        let watchdog = self.break_after(timeout_ms);
+        let result = body(self, here);
+        let by_watchdog = watchdog.is_some_and(Watchdog::disarm);
+        // What a host asked for is done with, and no break for it may reach the travel back.
+        let cut_short = operation.cut_short_by(by_watchdog, timeout_ms);
+        let landing = self.rewind_replay(mark).ok_or(DbgEngError::NotAReplay)?;
+        Ok((result, landing, cut_short))
     }
 
     /// The last access of the kinds `access` names to `[address, address + size)` before the
@@ -2119,7 +2268,7 @@ impl DebugEngine {
     /// `t-` does. For 1,605 of 1,610 steps that was the last instruction TTD lists for the thread
     /// before the position, and for the other five a later position with no instruction listed at
     /// it. So a caller that needs one asks [`Self::ttd_accesses_at`] whether it is there. On ARM64
-    /// `t-` came to that instruction each of 1,394 times, and this method has not been run.
+    /// `t-` came to that instruction each of 1,394 times.
     ///
     /// **The engine does not answer that `None`.** From a thread's first position it goes to the
     /// start of the recording, on whichever thread began it, and reports a step like any other. So
@@ -2449,6 +2598,21 @@ mod tests {
         }
     }
 
+    /// The record has what the list left of the time, and something where it left nothing.
+    #[test]
+    fn test_the_record_of_an_exception_has_what_is_left_of_the_time() {
+        let left = |bound, spent| left_for_a_record(bound, Duration::from_millis(spent));
+        assert_eq!(left(5_000, 0), 5_000);
+        assert_eq!(left(5_000, 1_500), 3_500);
+        for spent in [4_500, 5_000, u64::from(u32::MAX) + 7_000] {
+            assert_eq!(left(5_000, spent), 1_000, "after {spent} ms");
+        }
+        // No bound is none for the record either.
+        for spent in [0, 9_000] {
+            assert_eq!(left(0, spent), 0);
+        }
+    }
+
     #[test]
     fn test_a_record_is_read_as_windows_lays_it_out() {
         const AT: u64 = 0x1000;
@@ -2539,6 +2703,25 @@ mod tests {
             TtdAccessMask::parse(""),
             Err(DbgEngError::InvalidTtdQuery(_))
         ));
+    }
+
+    /// A query's symbols are asked for in the modules its patterns name, and in no other.
+    #[test]
+    fn test_a_pattern_can_be_in_the_modules_it_names() {
+        for (pattern, module, can) in [
+            ("kernelbase!WriteFile", "KERNELBASE", true),
+            ("kernelbase!WriteFile", "KERNEL32", false),
+            ("kernel!WriteFile", "KERNELBASE", false),
+            ("kernel*!WriteFile", "KERNELBASE", true),
+            ("kernel*!WriteFile", "ntdll", false),
+            ("KERNELBASE*!WriteFile", "ntdll", false),
+            ("*!WriteFile", "ntdll", true),
+            ("WriteFile", "ntdll", true),
+            // What follows the wildcard is not looked at.
+            ("kernel?2!WriteFile", "KERNELBASE", true),
+        ] {
+            assert_eq!(can_be_in(pattern, module), can, "{pattern} in {module}");
+        }
     }
 
     #[test]

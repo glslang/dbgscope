@@ -39,8 +39,9 @@ All notable changes to this project are documented here. The format follows
   `TtdListing` that keeps the first `limit` records, counts the rest without reading them, and
   stops at a bound with the count it had. That is between two records: no break is let through to
   TTD, because none was seen to stop it and one that came while it looked for functions ended the
-  process. Alongside them: `ttd_threads`, `ttd_lifetime`,
-  `ttd_seek` (confirmed arrival), `ttd_excursion` (put back where it was, reporting the
+  process. So `ttd_calls` first asks for the symbols of the modules its patterns name, where a break
+  does end the wait for a symbol server. Alongside them: `ttd_threads`, `ttd_lifetime`,
+  `ttd_seek` (confirmed arrival), `ttd_excursion` (bounded, and put back where it was, reporting the
   `ReplayLanding`), `ttd_accesses_at` / `ttd_accesses_in` (`MemoryForPositionRange`, which with the
   execute kind lists the instructions that ran), the bounded searches back
   `ttd_previous_access` and `ttd_previous_register_write`, and `ttd_step_back`, which steps the
@@ -58,10 +59,11 @@ All notable changes to this project are documented here. The format follows
 - **`ttd_exception` gives the exception that a replay is at**, however the replay came there. After a
   seek the engine's own last event is a breakpoint that the program never had, so this takes the
   exception from TTD's list, which `ttd_events` gives with its code, flags and address as well. Its
-  parameters are not in that list. They are read where the program has them. It also names the
-  thread and the nearest exceptions before and after. Not all that TTD lists, or that its recorder
-  puts down as the parameters of an access violation, is what the program had: `TtdException` and
-  `ttd_exception` say what was seen to differ. `examples/ttd_exceptions_probe.rs` is the record.
+  parameters are not in that list. They are read where the program has them, and the bound is for that
+  as well. It also names the thread and the nearest exceptions before and after. Not all that TTD
+  lists, or that its recorder puts down as the parameters of an access violation, is what the program
+  had: `TtdException` and `ttd_exception` say what was seen to differ.
+  `examples/ttd_exceptions_probe.rs` is the record.
 - **An A64 instruction that moves vector elements says which.** `Operand::Vector` gives the
   registers a structure load or store, `ins`, `dup`, `umov`, `smov` or an upper-half `fmov` names,
   how wide their elements are, and which of them it moves; `VectorOperand::bytes` is that as a range
@@ -126,6 +128,16 @@ All notable changes to this project are documented here. The format follows
   carry the outcome as a `ReplayLanding`: `Rewound`, or `NotRewound` with both positions when the
   travel back failed. On every other target they are `None`, at the cost of one `GetDebuggeeType`
   per resume. `examples/ttd_position_probe.rs` holds the measurements.
+- **A break ends the wait for a symbol server where a run, a step, a seek or an open lands**, on a
+  recording and on a live program. The engine looks up symbols there while it still counts the target
+  as running, and `SetInterrupt`'s active kind does not reach that: an `interrupt` or a deadline did
+  nothing until the download was over (windbg-mcp item 164). One that has ended nothing after 200 ms
+  is now followed by a passive one, a host's as well as a deadline's. It takes an engine that hears a
+  break while it downloads: WinDbg's 10.0.29617 does, and 10.0.26100, which Windows and the SDK have,
+  does not, in a command either. On a live kernel, where this was not measured, breaks are as they
+  were. `disassemble_bounded` also breaks in at its deadline, which it only looked at between two
+  lines. And what is left of a break that ended a wait no longer reaches the next call, as it could
+  after `run_to_address`, `wait_for_event`, a launch or an attach.
 - The library's `windows` dependency adds `Win32_System_Com`, `Win32_System_Ole` and
   `Win32_System_Variant`, which `IModelObject::GetIntrinsicValue` is gated on.
 

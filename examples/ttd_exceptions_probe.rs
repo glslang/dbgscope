@@ -22,6 +22,10 @@
 //! What it said on 2027-01-01 (dbgeng 10.0.29661.1004 and TTD 1.11.617.0; recorded by TTD
 //! 1.11.584.0), on x64 and x86 alike: the handler was given 55 exceptions, and the record of each
 //! was found. TTD lists 57 of the x64 program and 93 of the x86 one.
+//!
+//! On ARM64 (2027-01-02, dbgeng 10.0.29617.1000 and TTD 1.11.610.0) the record of each of the 55 was
+//! found as well. Then it fails, where `.frame /c` has chosen a function with another inlined in it:
+//! afterwards `.frame` names that one. The thread and the registers are the chosen ones.
 
 use std::panic::catch_unwind;
 use std::sync::Barrier;
@@ -48,7 +52,7 @@ const WAIT_MS: u32 = 60_000;
 const PAGE: usize = 0x1000;
 /// The codes of the exceptions that the program raises are this and a number.
 const RAISED: u32 = 0xe000_0000;
-/// Windows sets this in the flags of one that an x64 program raised, before a handler has them.
+/// Windows sets this in the flags of one that an x64 or ARM64 program raised, before a handler has them.
 const BY_A_PROGRAM: u32 = 0x80;
 
 /// What the handler was given: the thread, and the record's code, flags, nested record, address,
@@ -252,7 +256,7 @@ fn main() {
         e.ttd_seek(*position).expect("seek to where there is none");
         let here = e.ttd_exception(WAIT_MS).expect("ask where there is none");
         assert!(
-            here.exception.is_none() && here.record.is_none(),
+            here.exception.is_none() && here.record.value.is_none(),
             "{here:?}"
         );
         let next = listed.partition_point(|at| at.position < *position);
@@ -281,7 +285,13 @@ fn main() {
             after,
             ..
         } = *here;
-        (position, exception, here.record.clone(), before, after)
+        (
+            position,
+            exception,
+            here.record.value.clone(),
+            before,
+            after,
+        )
     };
     // Asks, and asks again with another thread and frame chosen, or a frame and its registers. That
     // is no matter to it, and stays as it was. Whether the replay was moved for the record shows in
@@ -331,7 +341,7 @@ fn main() {
             stepped_to += 1;
         }
 
-        if let Some(mut record) = here.record.clone() {
+        if let Some(mut record) = here.record.value.clone() {
             assert_eq!(record.flags, at.exception.flags);
             record.flags &= !BY_A_PROGRAM;
             found.push((on, record));
@@ -343,7 +353,7 @@ fn main() {
     let set = e.instruction_set();
     let by_a_program = |at: &&TtdExceptionAt| at.exception.flags & BY_A_PROGRAM != 0;
     let flagged = listed.iter().filter(by_a_program).count();
-    assert_eq!(flagged, usize::from(set == InstructionSet::Amd64));
+    assert_eq!(flagged, usize::from(set != InstructionSet::X86));
     // On each thread, in order. TTD lists some of them twice.
     let of_each_thread = |all: &[(u32, ExceptionRecord)]| {
         let mut all = all.to_vec();
@@ -352,7 +362,9 @@ fn main() {
         all
     };
     assert_eq!(of_each_thread(&found), of_each_thread(&kept));
-    let without = answers.iter().filter(|(_, here)| here.record.is_none());
+    let without = answers
+        .iter()
+        .filter(|(_, here)| here.record.value.is_none());
     let without: Vec<_> = without.filter_map(|(_, here)| here.exception).collect();
     assert_eq!(without.len(), 1);
     assert_eq!(without[0].code, 0xc000_0025, "that of the `__fastfail`");
@@ -385,7 +397,7 @@ fn main() {
                 let (thread, there) = moved_to.expect("one that is listed");
                 assert_eq!(on, *thread);
                 assert_eq!(all_but_thread(&here), all_but_thread(there));
-                let record = here.record.as_ref();
+                let record = here.record.value.as_ref();
                 let has_parameters = record.is_some_and(|record| !record.parameters.is_empty());
                 assert!(!(moved && has_parameters), "{here:?}");
                 ran_to += 1;
@@ -416,7 +428,7 @@ fn main() {
         let (to, threads) = run_back(turn);
         let before = chosen();
         let (_, landing) = e
-            .ttd_excursion(|e| e.ttd_seek(start))
+            .ttd_excursion(0, |e, _| e.ttd_seek(start))
             .expect("leave and come back");
         assert_eq!(landing, ReplayLanding::Rewound { to });
         assert_eq!(chosen(), before);
