@@ -6857,8 +6857,7 @@ impl DebugEngine {
     }
 
     /// The address of the process that was chosen in place of the current one, as `.process` does, or
-    /// `None` if none was: an `EPROCESS` on a kernel target, whose user-mode addresses are then that
-    /// process's, and a PEB in user mode.
+    /// `None` if none was: an `EPROCESS` on a kernel target, and a PEB in user mode.
     pub fn implicit_process_data_offset(&self) -> Option<u64> {
         let objects = self.system_objects().ok()?;
         let implicit = unsafe { objects.GetImplicitProcessDataOffset() }.ok()?;
