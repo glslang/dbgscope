@@ -53,7 +53,8 @@ see [Unknown, not absent](docs/unknown-not-absent.md).
   `debugger_context_guard`) for temporarily selecting another process or thread without leaving
   the engine there. `session_processes` and `session_threads` keep DbgEng's selection ids separate
   from operating-system PIDs/TIDs, and the full guard restores process, thread and scope together,
-  with a thread or a process that `.thread` or `.process` chose by its address.
+  with a thread or a process that `.thread` or `.process` chose by its address. On a live kernel it
+  also restores what `.process /p` and `.effmach` set.
 - **Kernel pool walking** (`pool::query`): `find_tag`, `chunk_at` with neighbours, `tag_census`,
   `snapshot_report` — every answer paired with the coverage of the walk it came from.
 - **User-mode Segment Heap walking** (`heap`): version-aware queries over the same page-segment,

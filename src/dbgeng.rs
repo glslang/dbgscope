@@ -39,9 +39,9 @@ use windows::Win32::System::Diagnostics::Debug::Extensions::{
     DEBUG_FORMAT_USER_SMALL_THREAD_INFO, DEBUG_FORMAT_USER_SMALL_UNLOADED_MODULES,
     DEBUG_FRAME_DEFAULT, DEBUG_HANDLE_DATA_BASIC, DEBUG_HANDLE_DATA_TYPE_BASIC,
     DEBUG_HANDLE_DATA_TYPE_OBJECT_NAME_WIDE, DEBUG_HANDLE_DATA_TYPE_TYPE_NAME_WIDE,
-    DEBUG_INTERRUPT_ACTIVE, DEBUG_INTERRUPT_PASSIVE, DEBUG_KERNEL_SMALL_DUMP,
-    DEBUG_LAST_EVENT_INFO_EXCEPTION, DEBUG_MODNAME_SYMBOL_FILE, DEBUG_MODULE_PARAMETERS,
-    DEBUG_MODULE_USER_MODE, DEBUG_OUTCTL_THIS_CLIENT, DEBUG_OUTPUT_NORMAL,
+    DEBUG_INTERRUPT_ACTIVE, DEBUG_INTERRUPT_PASSIVE, DEBUG_KERNEL_CONNECTION,
+    DEBUG_KERNEL_SMALL_DUMP, DEBUG_LAST_EVENT_INFO_EXCEPTION, DEBUG_MODNAME_SYMBOL_FILE,
+    DEBUG_MODULE_PARAMETERS, DEBUG_MODULE_USER_MODE, DEBUG_OUTCTL_THIS_CLIENT, DEBUG_OUTPUT_NORMAL,
     DEBUG_PROC_DESC_NO_COMMAND_LINE, DEBUG_PROC_DESC_NO_MTS_PACKAGES, DEBUG_PROC_DESC_NO_PATHS,
     DEBUG_PROC_DESC_NO_SERVICES, DEBUG_PROC_DESC_NO_SESSION_ID, DEBUG_PROC_DESC_NO_USER_NAME,
     DEBUG_REGISTER_DESCRIPTION, DEBUG_REGISTER_SUB_REGISTER, DEBUG_SCOPE_GROUP_ALL,
@@ -495,6 +495,19 @@ const WAIT_INFINITE: u32 = u32::MAX;
 /// See [`DebugEngine::attach_kernel`].
 const KERNEL_ATTACH_WAIT_MS: u32 = 60_000;
 
+/// The words of `.cache` that have the engine translate addresses itself, each with the line that a bare
+/// `.cache` prints while it is in force. `.process /p` sets the first and `/P` the second.
+const FORCED_TRANSLATIONS: [(&str, &str); 2] = [
+    (
+        "forcedecodeuser",
+        "** User virtual addresses are translated to physical addresses before access",
+    ),
+    (
+        "forcedecodeptes",
+        "** Virtual addresses are translated to physical addresses before access",
+    ),
+];
+
 /// Buffer sizes offered to `GetScope` for a scope's register context, smallest first.
 ///
 /// The engine rejects a buffer below the target's `CONTEXT` size and accepts anything at or
@@ -609,7 +622,8 @@ impl InterruptHandle {
     /// dump as well.
     ///
     /// **While TTD answers a query it is not issued**, only filed, and the query stops before the
-    /// next record it reads: see [`DebugEngine::hold_breaks`].
+    /// next record it reads: see [`DebugEngine::hold_breaks`]. Nor is it while a live kernel moves to
+    /// another processor: see [`DebugEngine::set_current_thread_engine_id`].
     ///
     /// **Both halves happen under one lock, and that is the fix rather than a detail**
     /// (dbgscope#135 half A). The old shape stored an engine-wide flag and then called
@@ -4059,6 +4073,10 @@ impl std::fmt::Debug for Scope {
 /// are its processors, so those two are how any other thread is looked at there. DbgEng drops both
 /// when a process is selected, even if it is the current one.
 ///
+/// **And two things that a live kernel's move to another processor drops**: the machine type that
+/// `.effmach` set, and that `.process /p` has addresses read through the chosen process's page tables,
+/// where the target would use those its processor is on.
+///
 /// The ids are DbgEng's session-local ids, not operating-system ids. They are intentionally not
 /// editable: a caller selects with the explicitly named setters, while this value represents an
 /// engine state that actually existed and can be restored.
@@ -4068,6 +4086,10 @@ pub struct DebuggerContext {
     thread_engine_id: u32,
     implicit_thread: Option<u64>,
     implicit_process: Option<u64>,
+    effective_processor: u32,
+    /// How addresses are translated, as the word of `.cache` that sets it: see
+    /// [`DebugEngine::forced_translation`].
+    translation: Option<&'static str>,
     scope: Scope,
     target: u64,
 }
@@ -5687,6 +5709,11 @@ impl DebuggeeType {
         self.is_kernel() && self.qualifier < DEBUG_KERNEL_SMALL_DUMP
     }
 
+    /// Whether this is a live kernel over a KD connection, and not a local one or one over EXDI.
+    fn is_kd_connection(self) -> bool {
+        self.is_kernel() && self.qualifier == DEBUG_KERNEL_CONNECTION
+    }
+
     /// Whether this is a **Time Travel Debugging replay**: a user-mode target with the
     /// `DEBUG_USER_WINDOWS_IDNA` qualifier — iDNA being TTD's name before it shipped.
     ///
@@ -5958,8 +5985,9 @@ impl DebugEngine {
     }
 
     /// Holds back every break until the guard is dropped, a deadline's and a host's alike, for
-    /// calls that one would end this process in. A host's is still filed against the operation
-    /// running, which has to look for it, and for its own deadline.
+    /// calls that one would end this process in, or that would pass it on to a stopped target. A
+    /// host's is still filed against the operation running, which has to look for it, and for its own
+    /// deadline.
     ///
     /// One that is pending already would reach those calls as well, so it is dropped here. If it
     /// was for an operation, that one still has it filed.
@@ -6810,10 +6838,36 @@ impl DebugEngine {
     /// only the previous process id.
     pub fn set_current_process_engine_id(&self, id: u32) -> Result<(), DbgEngError> {
         let objects = self.system_objects()?;
+        let chosen = self.implicit_process_data_offset();
         unsafe { objects.SetCurrentProcessId(id) }.map_err(|source| DbgEngError::Context {
             operation: format!("selecting process engine id {id}"),
             source,
-        })
+        })?;
+        self.forget_memory_read_for(chosen)
+    }
+
+    /// Empties the engine's cache of a live kernel's memory, unless `chosen` is still the process that
+    /// was chosen in place of the current one.
+    ///
+    /// The cache goes by address alone, so where two processes have one it would give the bytes read for
+    /// the other. `.process` empties it. The interface behind that does not, nor does a selection that
+    /// drops the process.
+    fn forget_memory_read_for(&self, chosen: Option<u64>) -> Result<(), DbgEngError> {
+        if self.is_live_kernel() && self.implicit_process_data_offset() != chosen {
+            self.execute_command(".cache flushall")?;
+        }
+        Ok(())
+    }
+
+    /// The word of `.cache` that sets the translation now in force, or `None` where the target is no live
+    /// kernel. Read from what `.cache` prints, as no interface says it.
+    fn forced_translation(&self) -> Result<Option<&'static str>, DbgEngError> {
+        if !self.is_live_kernel() {
+            return Ok(None);
+        }
+        Ok(Some(forced_translation_in(
+            &self.execute_command(".cache")?,
+        )))
     }
 
     /// The operating-system process id of DbgEng's current process.
@@ -6890,20 +6944,46 @@ impl DebugEngine {
     /// **That is so for the current thread too.** On a kernel target the engine takes its selection
     /// for nothing to do, and leaves in force what `.thread`, `.process`, `.cxr` and `.frame` chose.
     /// The stack of a thread chosen so would then pass for the one the processor runs.
+    ///
+    /// **On a live kernel another thread is another processor, and this waits for the move.** Over a
+    /// KD connection the engine only notes it, answers success and still counts the target as stopped.
+    /// The next wait makes the move, and so does the next command, before it runs or halfway through
+    /// its line. Without a wait here every answer would be the old processor's until then. And once a
+    /// command had made the move, the next run ended at once, before the target had run.
+    ///
+    /// **That wait has no deadline, and no break is issued during it.** The target answers in about 2 ms.
+    /// It is stopped, so it would keep a break and stop at once when it next ran. And an engine that was
+    /// made to give up on the wait, with `DEBUG_INTERRUPT_EXIT`, hung afterwards with the target still
+    /// stopped. Measured 2027-01-02 over KDNET on a guest of four processors, `dbgeng` 10.0.29661.1004.
+    ///
+    /// Success means that the engine is on that thread. Its own does not: by its code it gives one on a
+    /// local kernel too, where it cannot move.
     pub fn set_current_thread_engine_id(&self, id: u32) -> Result<(), DbgEngError> {
-        let objects = self.system_objects()?;
-        let select = || -> windows::core::Result<()> {
-            let current = unsafe { objects.GetCurrentThreadId() }.is_ok_and(|now| now == id);
-            if current && self.is_kernel_target().unwrap_or(false) {
-                // Selecting its process drops all four, in `dbgeng` 10.0.29661.1004.
-                unsafe { objects.SetCurrentProcessId(objects.GetCurrentProcessId()?) }?;
-            }
-            unsafe { objects.SetCurrentThreadId(id) }
-        };
-        select().map_err(|source| DbgEngError::Context {
+        let failed = |source| DbgEngError::Context {
             operation: format!("selecting thread engine id {id}"),
             source,
-        })
+        };
+        let objects = self.system_objects()?;
+        let current = || unsafe { objects.GetCurrentThreadId() };
+        if current().is_ok_and(|now| now == id) && self.is_kernel_target().unwrap_or(false) {
+            // Selecting its process drops all four, in `dbgeng` 10.0.29661.1004.
+            self.set_current_process_engine_id(self.current_process_engine_id()?)?;
+        }
+        let over_kd = self
+            .debuggee_type()
+            .is_ok_and(DebuggeeType::is_kd_connection);
+        let _held = over_kd.then(|| self.hold_breaks());
+        unsafe { objects.SetCurrentThreadId(id) }.map_err(failed)?;
+        if over_kd && current().map_err(failed)? != id {
+            unsafe { self.control.WaitForEvent(0, WAIT_INFINITE) }.map_err(failed)?;
+        }
+        match current().map_err(failed)? {
+            now if now == id => Ok(()),
+            now => Err(failed(windows::core::Error::new(
+                E_FAIL,
+                format!("the engine is on thread engine id {now}"),
+            ))),
+        }
     }
 
     /// The address of the system structure describing DbgEng's current thread
@@ -9174,6 +9254,8 @@ impl DebugEngine {
             thread_engine_id,
             implicit_thread: self.implicit_thread_data_offset(),
             implicit_process: self.implicit_process_data_offset(),
+            effective_processor: self.effective_processor_type()?,
+            translation: self.forced_translation()?,
             target: scope.target,
             scope,
         })
@@ -9185,6 +9267,7 @@ impl DebugEngine {
     /// because thread ids are process-local; the scope comes last because it belongs to the
     /// restored thread's stack. What was chosen by address comes between them: a selection drops it,
     /// and on a kernel target the chosen thread brings its registers and its innermost frame with it.
+    /// So does the processor type, since the scope's registers are of that type.
     ///
     /// The engine calls cannot be atomic, so an error is also an honest statement that restoration is
     /// unconfirmed — a caller that needs to surface that result should call
@@ -9205,11 +9288,28 @@ impl DebugEngine {
             })?;
         }
         if let Some(process) = context.implicit_process {
+            let chosen = self.implicit_process_data_offset();
             unsafe { objects.SetImplicitProcessDataOffset(process) }.map_err(|source| {
                 DbgEngError::Context {
                     operation: format!("choosing the process at {process:#x} again"),
                     source,
                 }
+            })?;
+            self.forget_memory_read_for(chosen)?;
+        }
+        if let Some(word) = context.translation
+            && self.forced_translation()? != context.translation
+        {
+            self.execute_command(&format!(".cache {word}"))?;
+        }
+        if self.effective_processor_type()? != context.effective_processor {
+            unsafe {
+                self.control
+                    .SetEffectiveProcessorType(context.effective_processor)
+            }
+            .map_err(|source| DbgEngError::Context {
+                operation: "setting the effective processor type again".into(),
+                source,
             })?;
         }
         self.set_scope(&context.scope)
@@ -12802,6 +12902,18 @@ impl Drop for DebuggerContextGuard<'_> {
     }
 }
 
+/// The word of `.cache` that sets the translation this output of a bare `.cache` reports.
+fn forced_translation_in(printed: &str) -> &'static str {
+    printed
+        .lines()
+        .find_map(|line| {
+            FORCED_TRANSLATIONS
+                .iter()
+                .find(|(_, says)| line.trim() == *says)
+        })
+        .map_or("noforcedecodeptes", |(word, _)| word)
+}
+
 /// Captures what a command prints, as UTF-8.
 ///
 /// **Wide, because the narrow interface hands text out in the system's code page.** What is not
@@ -13535,9 +13647,9 @@ mod tests {
         let kind = |class, qualifier| DebuggeeType { class, qualifier };
 
         let live = kind(DEBUG_CLASS_KERNEL, DEBUG_KERNEL_CONNECTION);
-        assert!(live.is_kernel() && live.is_live_kernel());
+        assert!(live.is_kernel() && live.is_live_kernel() && live.is_kd_connection());
         let local = kind(DEBUG_CLASS_KERNEL, DEBUG_KERNEL_LOCAL);
-        assert!(local.is_kernel() && local.is_live_kernel());
+        assert!(local.is_kernel() && local.is_live_kernel() && !local.is_kd_connection());
 
         for qualifier in [
             DEBUG_KERNEL_SMALL_DUMP,
@@ -13570,6 +13682,33 @@ mod tests {
             kind(DEBUG_CLASS_USER_WINDOWS, DEBUG_USER_WINDOWS_PROCESS),
             kind(DEBUG_CLASS_USER_WINDOWS, DEBUG_USER_WINDOWS_SMALL_DUMP)
         );
+    }
+
+    /// What `dbgeng` 10.0.29661.1004 printed for a live kernel, its figures cut short.
+    #[test]
+    fn test_what_cache_prints_names_the_word_that_sets_it_again() {
+        let printed = |line: &str| {
+            format!(
+                "Max cache size is       : 1048576 bytes (0x400 KB) \n\
+                 Number of regions cached: 0\n\
+                 ** Transition PTEs are implicitly decoded\n\
+                 {line}\
+                 ** Prototype PTEs are implicitly decoded\n"
+            )
+        };
+        for (line, word) in [
+            ("", "noforcedecodeptes"),
+            (
+                "** User virtual addresses are translated to physical addresses before access\n",
+                "forcedecodeuser",
+            ),
+            (
+                "** Virtual addresses are translated to physical addresses before access\n",
+                "forcedecodeptes",
+            ),
+        ] {
+            assert_eq!(forced_translation_in(&printed(line)), word);
+        }
     }
 
     #[test]
