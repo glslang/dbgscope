@@ -6947,11 +6947,13 @@ impl DebugEngine {
     ///
     /// **On a live kernel another thread is another processor, and this waits for the move.** Over a
     /// KD connection the engine only notes it, answers success and still counts the target as stopped.
-    /// The next wait makes the move, and so does the next command, before it runs or halfway through
-    /// its line. Without a wait here every answer would be the old processor's until then. And once a
-    /// command had made the move, the next run ended at once, before the target had run.
+    /// The next wait makes the move, and so does the next command. Without a wait here every answer
+    /// would be the old processor's until then.
     ///
-    /// **That wait has no deadline, and no break is issued during it.** The target answers in about 2 ms.
+    /// **Go back to the processor that stopped before the target runs on.** From another one a run or a
+    /// step ends at once, and the target has not run: the first one reports its stop again.
+    ///
+    /// **The wait has no deadline, and no break is issued during it.** The target answers in about 2 ms.
     /// It is stopped, so it would keep a break and stop at once when it next ran. And an engine that was
     /// made to give up on the wait, with `DEBUG_INTERRUPT_EXIT`, hung afterwards with the target still
     /// stopped. Measured 2027-01-02 over KDNET on a guest of four processors, `dbgeng` 10.0.29661.1004.
