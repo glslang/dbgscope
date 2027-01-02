@@ -63,7 +63,7 @@ use windows::Win32::System::Diagnostics::Debug::Extensions::{
     DEBUG_VALUE_INT64, DEBUG_VALUE_VECTOR64, DEBUG_VALUE_VECTOR128, DebugConnectWide,
     IDebugAdvanced2, IDebugBreakpoint2, IDebugClient6, IDebugControl4, IDebugDataSpaces4,
     IDebugEventContextCallbacks, IDebugOutputCallbacksWide, IDebugRegisters, IDebugSymbolGroup2,
-    IDebugSymbols5, IDebugSystemObjects,
+    IDebugSymbols5, IDebugSystemObjects, IDebugSystemObjects2,
 };
 // The debugger data model, for what TTD publishes there and nowhere else: a replay's position.
 use windows::Win32::System::Diagnostics::Debug::Extensions::{
@@ -3970,7 +3970,8 @@ impl std::fmt::Debug for Scope {
     }
 }
 
-/// A restorable debugger selection: current process, current thread and symbol/register scope.
+/// A restorable debugger selection: current process, current thread and symbol/register scope, with
+/// the thread and the process that were chosen in place of the current ones.
 ///
 /// DbgEng owns three related pieces of ambient state. `SetCurrentProcessId` can implicitly move
 /// the current thread, and moving either can make a previously selected frame's scope describe a
@@ -3979,6 +3980,10 @@ impl std::fmt::Debug for Scope {
 /// [`DebugEngine::set_debugger_context`]; [`DebugEngine::debugger_context_guard`] is the usual
 /// RAII form.
 ///
+/// **It also has what `.thread` and `.process` chose by address.** A kernel target's engine threads
+/// are its processors, so those two are how any other thread is looked at there. DbgEng drops both
+/// when a process is selected, even if it is the current one.
+///
 /// The ids are DbgEng's session-local ids, not operating-system ids. They are intentionally not
 /// editable: a caller selects with the explicitly named setters, while this value represents an
 /// engine state that actually existed and can be restored.
@@ -3986,6 +3991,8 @@ impl std::fmt::Debug for Scope {
 pub struct DebuggerContext {
     process_engine_id: u32,
     thread_engine_id: u32,
+    implicit_thread: Option<u64>,
+    implicit_process: Option<u64>,
     scope: Scope,
     target: u64,
 }
@@ -6788,14 +6795,27 @@ impl DebugEngine {
         })
     }
 
-    /// Selects a thread by DbgEng's id in the current process.
+    /// Selects a thread by DbgEng's id in the current process, with its own registers and its
+    /// innermost frame.
     ///
     /// Thread ids are process-local. Select the intended process first, and hold a
     /// [`DebuggerContextGuard`] when this is temporary so the previous process, thread and scope
     /// are restored together.
+    ///
+    /// **That is so for the current thread too.** On a kernel target the engine takes its selection
+    /// for nothing to do, and leaves in force what `.thread`, `.process`, `.cxr` and `.frame` chose.
+    /// The stack of a thread chosen so would then pass for the one the processor runs.
     pub fn set_current_thread_engine_id(&self, id: u32) -> Result<(), DbgEngError> {
         let objects = self.system_objects()?;
-        unsafe { objects.SetCurrentThreadId(id) }.map_err(|source| DbgEngError::Context {
+        let select = || -> windows::core::Result<()> {
+            let current = unsafe { objects.GetCurrentThreadId() }.is_ok_and(|now| now == id);
+            if current && self.is_kernel_target().unwrap_or(false) {
+                // Selecting its process drops all four, in `dbgeng` 10.0.29661.1004.
+                unsafe { objects.SetCurrentProcessId(objects.GetCurrentProcessId()?) }?;
+            }
+            unsafe { objects.SetCurrentThreadId(id) }
+        };
+        select().map_err(|source| DbgEngError::Context {
             operation: format!("selecting thread engine id {id}"),
             source,
         })
@@ -6810,13 +6830,40 @@ impl DebugEngine {
     /// thread preempted between two breakpoints can resume on another one, while another thread
     /// takes the processor. Matching an allocation's entry to its return needs the thread, and
     /// this names it. Like that query, it answers about the engine's current thread whatever
-    /// context `.thread` has switched the registers to.
+    /// context `.thread` has switched the registers to; [`Self::implicit_thread_data_offset`] names
+    /// that one.
     pub fn current_thread_data_offset(&self) -> Result<u64, DbgEngError> {
         let objects = self.system_objects()?;
         unsafe { objects.GetCurrentThreadDataOffset() }.map_err(|source| DbgEngError::Context {
             operation: "reading the current thread's data offset".into(),
             source,
         })
+    }
+
+    /// The address of the thread that was chosen in place of the current one, as `.thread` does, or
+    /// `None` if none was.
+    ///
+    /// **On a kernel target the registers and the stack are then that thread's**, unless `.cxr` has
+    /// set others since, while [`Self::current_thread_data_offset`] still names the thread that the
+    /// current processor runs. In user mode it is a TEB, and the registers stay the current thread's.
+    ///
+    /// Where the engine does not say, none was. It keeps the address of a chosen one, and has to read
+    /// the target only for the current one's.
+    pub fn implicit_thread_data_offset(&self) -> Option<u64> {
+        let objects = self.system_objects().ok()?;
+        let implicit = unsafe { objects.GetImplicitThreadDataOffset() }.ok()?;
+        let current = unsafe { objects.GetCurrentThreadDataOffset() }.ok();
+        (current != Some(implicit)).then_some(implicit)
+    }
+
+    /// The address of the process that was chosen in place of the current one, as `.process` does, or
+    /// `None` if none was: an `EPROCESS` on a kernel target, whose user-mode addresses are then that
+    /// process's, and a PEB in user mode.
+    pub fn implicit_process_data_offset(&self) -> Option<u64> {
+        let objects = self.system_objects().ok()?;
+        let implicit = unsafe { objects.GetImplicitProcessDataOffset() }.ok()?;
+        let current = unsafe { objects.GetCurrentProcessDataOffset() }.ok();
+        (current != Some(implicit)).then_some(implicit)
     }
 
     /// Which of the target's processors the debugger is currently on, or `None` where no
@@ -8789,6 +8836,10 @@ impl DebugEngine {
     /// its output says `Implicit thread is now ffffe284fe4dd040` partway through. It puts them
     /// back before it returns, which the scope is precisely what it does *not* do.
     ///
+    /// **A thread or a process that `.thread` or `.process` chose in their place is not put back.**
+    /// The analysis drops both, and they are no part of a scope either. What keeps them is
+    /// [`Self::debugger_context_guard`].
+    ///
     /// **Sizing the context blob.** `GetScope` neither reports nor negotiates the size of the
     /// context it wants: it rejects a buffer smaller than the target's `CONTEXT` with
     /// `E_INVALIDARG` and accepts any buffer at or above it, filling the front. (Measured on an
@@ -9019,6 +9070,9 @@ impl DebugEngine {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// Where a thread may have been chosen with `.thread`, [`Self::debugger_context_guard`] is the one
+    /// to take: see [`Self::scope`].
     pub fn scope_guard(&self) -> Result<ScopeGuard<'_>, DbgEngError> {
         Ok(ScopeGuard {
             engine: self,
@@ -9039,6 +9093,8 @@ impl DebugEngine {
         Ok(DebuggerContext {
             process_engine_id,
             thread_engine_id,
+            implicit_thread: self.implicit_thread_data_offset(),
+            implicit_process: self.implicit_process_data_offset(),
             target: scope.target,
             scope,
         })
@@ -9048,20 +9104,40 @@ impl DebugEngine {
     ///
     /// The target identity is checked **before any selection is changed**. Process comes first
     /// because thread ids are process-local; the scope comes last because it belongs to the
-    /// restored thread's stack. The three engine calls cannot be atomic, so an error is also an
-    /// honest statement that restoration is unconfirmed — a caller that needs to surface that
-    /// result should call [`DebuggerContextGuard::restore`] explicitly instead of relying only on
-    /// its best-effort `Drop`.
+    /// restored thread's stack. What was chosen by address comes between them: a selection drops it,
+    /// and on a kernel target the chosen thread brings its registers and its innermost frame with it.
+    ///
+    /// The engine calls cannot be atomic, so an error is also an honest statement that restoration is
+    /// unconfirmed — a caller that needs to surface that result should call
+    /// [`DebuggerContextGuard::restore`] explicitly instead of relying only on its best-effort `Drop`.
     pub fn set_debugger_context(&self, context: &DebuggerContext) -> Result<(), DbgEngError> {
         if context.target != self.target_identity() {
             return Err(DbgEngError::DebuggerContextFromAnotherTarget);
         }
         self.set_current_process_engine_id(context.process_engine_id)?;
         self.set_current_thread_engine_id(context.thread_engine_id)?;
+        let objects = self.system_objects()?;
+        if let Some(thread) = context.implicit_thread {
+            unsafe { objects.SetImplicitThreadDataOffset(thread) }.map_err(|source| {
+                DbgEngError::Context {
+                    operation: format!("choosing the thread at {thread:#x} again"),
+                    source,
+                }
+            })?;
+        }
+        if let Some(process) = context.implicit_process {
+            unsafe { objects.SetImplicitProcessDataOffset(process) }.map_err(|source| {
+                DbgEngError::Context {
+                    operation: format!("choosing the process at {process:#x} again"),
+                    source,
+                }
+            })?;
+        }
         self.set_scope(&context.scope)
     }
 
-    /// Captures the current process, thread and scope and restores them when dropped.
+    /// Captures the current process, thread and scope, and what was chosen in place of the first two,
+    /// and restores them when dropped.
     pub fn debugger_context_guard(&self) -> Result<DebuggerContextGuard<'_>, DbgEngError> {
         Ok(DebuggerContextGuard {
             engine: self,
@@ -12262,9 +12338,9 @@ impl DebugEngine {
     }
 
     /// `IDebugSystemObjects` off this engine's client.
-    fn system_objects(&self) -> Result<IDebugSystemObjects, DbgEngError> {
+    fn system_objects(&self) -> Result<IDebugSystemObjects2, DbgEngError> {
         self.client.cast().map_err(|source| DbgEngError::Context {
-            operation: "querying IDebugSystemObjects".into(),
+            operation: "querying IDebugSystemObjects2".into(),
             source,
         })
     }
@@ -12598,10 +12674,11 @@ impl Drop for ScopeGuard<'_> {
     }
 }
 
-/// Holds the engine's process, thread and scope selection and restores all three when dropped.
+/// Holds the engine's process, thread and scope selection, with what was chosen in place of the first
+/// two, and restores all of it when dropped.
 ///
 /// From [`DebugEngine::debugger_context_guard`]. `Drop` is best-effort because it cannot report a
-/// target disappearing or one of DbgEng's three restore calls failing. A caller whose result must
+/// target disappearing or one of DbgEng's restore calls failing. A caller whose result must
 /// say whether restoration was confirmed calls [`Self::restore`] before the guard leaves scope.
 #[must_use = "the debugger context is restored when this is dropped, so dropping it immediately restores nothing later"]
 pub struct DebuggerContextGuard<'a> {
@@ -18588,7 +18665,8 @@ mod tests {
     }
 
     /// The typed inventory carries both id namespaces, and the full guard restores all three
-    /// pieces of ambient debugger state after moving to another process and one of its threads.
+    /// pieces of ambient debugger state after moving to another process and one of its threads, and
+    /// what was chosen by address in place of the current ones.
     #[test]
     #[cfg(not(miri))]
     fn test_thread_inventory_and_context_guard_restore_the_selection() {
@@ -18639,16 +18717,36 @@ mod tests {
             "the session does not hold both processes: {held:?}"
         );
 
-        let before = e.debugger_context().expect("could not save context");
+        let first = e.debugger_context().expect("could not save context");
         let (other_process, other_pid) = held
             .iter()
             .copied()
-            .find(|(engine_id, _)| *engine_id != before.process_engine_id())
+            .find(|(engine_id, _)| *engine_id != first.process_engine_id())
             .expect("no other process to select");
+
+        // In user mode, a TEB and a PEB are what `.thread` and `.process` take.
+        let chosen = || {
+            (
+                e.implicit_thread_data_offset(),
+                e.implicit_process_data_offset(),
+            )
+        };
+        assert_eq!(chosen(), (None, None), "nothing was chosen yet");
+        e.set_current_process_engine_id(other_process)
+            .expect("could not select the other process");
+        let teb = e.current_thread_teb().expect("no TEB");
+        let peb = e.current_process_peb().expect("no PEB");
+        e.set_debugger_context(&first).expect("could not go back");
+        e.execute_command(&format!(".thread {teb:x}; .process {peb:x}"))
+            .expect("could not choose them");
+        assert_eq!(chosen(), (Some(teb), Some(peb)));
+
+        let before = e.debugger_context().expect("could not save context");
         {
             let guard = e.debugger_context_guard().expect("could not guard context");
             e.set_current_process_engine_id(other_process)
                 .expect("could not select the other process");
+            assert_eq!(chosen(), (None, None), "the selection did not drop them");
             assert_eq!(
                 e.current_process_system_id().expect("selected process pid"),
                 other_pid,
@@ -18677,6 +18775,9 @@ mod tests {
             before,
             "dropping the guard moved the explicitly restored context"
         );
+        assert_eq!(chosen(), (Some(teb), Some(peb)));
+        e.set_debugger_context(&first).expect("could not go back");
+        assert_eq!(chosen(), (None, None), "nothing was chosen in that one");
 
         e.end_session().expect("end_session failed");
         let _ = attached.kill();
