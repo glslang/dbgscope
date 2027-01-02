@@ -158,5 +158,46 @@ fn main() {
         e.scope().expect("scope() failed") == fresh
     );
 
+    // --- 5. a thread that `.thread` chose is no part of the scope -----------------------
+    println!("\n=== 5. a thread chosen by its address ===");
+    // The target opened above has not got it.
+    let _ = e.execute_command(".load ext");
+    let here = e.current_thread_engine_id().expect("no current thread");
+    let threads = e.session_threads().expect("no threads");
+    // What another processor runs on a kernel target, and another thread's TEB in user mode.
+    let other = threads.iter().find_map(|(id, _)| {
+        let there = *id != here && e.set_current_thread_engine_id(*id).is_ok();
+        there.then(|| e.current_thread_data_offset().ok())?
+    });
+    e.set_current_thread_engine_id(here)
+        .expect("could not go back");
+    let Some(other) = other else {
+        println!("this target has no other thread that can be chosen");
+        let _ = e.end_session();
+        return;
+    };
+    let choose = || e.execute_command(&format!(".thread {other:x}"));
+    let say = |when: &str| {
+        let chosen = e.implicit_thread_data_offset();
+        let chosen = chosen.map_or("none".to_string(), |thread| format!("{thread:#x}"));
+        println!("{when}: chosen {chosen}, [{}]", frame(&e));
+    };
+    let _ = choose();
+    say("chosen                 ");
+    {
+        let _scope = e.scope_guard().expect("scope_guard() failed");
+        let _ = e.execute_command("!analyze -v");
+    }
+    say("analysed, scope guard  ");
+    let _ = choose();
+    {
+        let _context = e.debugger_context_guard().expect("no context guard");
+        let _ = e.execute_command("!analyze -v");
+    }
+    say("analysed, context guard");
+    e.set_current_thread_engine_id(here)
+        .expect("could not select the current thread");
+    say("current one selected   ");
+
     let _ = e.end_session();
 }

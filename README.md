@@ -52,7 +52,8 @@ see [Unknown, not absent](docs/unknown-not-absent.md).
 - **Process/thread context save/restore** (`debugger_context`, `set_debugger_context`,
   `debugger_context_guard`) for temporarily selecting another process or thread without leaving
   the engine there. `session_processes` and `session_threads` keep DbgEng's selection ids separate
-  from operating-system PIDs/TIDs, and the full guard restores process, thread and scope together.
+  from operating-system PIDs/TIDs, and the full guard restores process, thread and scope together,
+  with a thread or a process that `.thread` or `.process` chose by its address.
 - **Kernel pool walking** (`pool::query`): `find_tag`, `chunk_at` with neighbours, `tag_census`,
   `snapshot_report` — every answer paired with the coverage of the walk it came from.
 - **User-mode Segment Heap walking** (`heap`): version-aware queries over the same page-segment,
@@ -313,7 +314,7 @@ Per-session paged heaps are outside the initial pool-map scope, and the command 
 | `src/pool_extension.rs` | The `!dbgscope.poolmap` exports. |
 | `examples/kdtest.rs` | Live-kernel exercise of the opener split over KDNET. |
 | `examples/session_fuzz.rs` | Seeded randomised command sequences checking the session invariant after every step. |
-| `examples/scope_restore.rs` | Re-validates scope save/restore against a dump. |
+| `examples/scope_restore.rs` | Re-validates scope save/restore against a dump, and that of a thread that `.thread` chose. |
 | `examples/split_open.rs` | Re-validates the two-step openers, including a guard dropped before the engine is pumped. |
 | `examples/typed_context.rs` | Typed reads next to the debugger's own text for the same state. |
 | `examples/user_heap_smoke.rs` | Launches a child, allocates across size regimes, walks its Segment Heap and checks it against the child's own `HeapWalk`. |

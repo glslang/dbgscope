@@ -93,7 +93,12 @@ All notable changes to this project are documented here. The format follows
   `DebuggerContext` / `DebuggerContextGuard` save-and-restore API. DbgEng's process selection can
   implicitly move its thread, and either can invalidate the selected frame's scope, so the guard
   restores all three as one context and refuses a token from a previous target before changing
-  any part of its successor.
+  any part of its successor. It also restores a thread and a process that `.thread` and `.process`
+  chose by address, which DbgEng drops when a process is selected. On a kernel target
+  `set_current_thread_engine_id` gives the current processor with its own registers and innermost
+  frame too, where `SetCurrentThreadId` leaves in force what those commands chose.
+- `DebugEngine::implicit_thread_data_offset` and `implicit_process_data_offset` give the thread and
+  the process that were chosen in place of the current ones, or `None`.
 - **`DebugEngine::ttd_position` reads a TTD replay's position typed**, as a `TtdPosition`
   (`sequence`, `steps`, ordered as the trace is, printing as `!tt` reads it), through the debugger
   data model rather than `!tt` or `dx` text. It answers `None` on anything that is not a trace, and
