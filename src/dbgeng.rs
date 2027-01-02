@@ -39,14 +39,14 @@ use windows::Win32::System::Diagnostics::Debug::Extensions::{
     DEBUG_FORMAT_USER_SMALL_THREAD_INFO, DEBUG_FORMAT_USER_SMALL_UNLOADED_MODULES,
     DEBUG_FRAME_DEFAULT, DEBUG_HANDLE_DATA_BASIC, DEBUG_HANDLE_DATA_TYPE_BASIC,
     DEBUG_HANDLE_DATA_TYPE_OBJECT_NAME_WIDE, DEBUG_HANDLE_DATA_TYPE_TYPE_NAME_WIDE,
-    DEBUG_INTERRUPT_ACTIVE, DEBUG_KERNEL_SMALL_DUMP, DEBUG_LAST_EVENT_INFO_EXCEPTION,
-    DEBUG_MODNAME_SYMBOL_FILE, DEBUG_MODULE_PARAMETERS, DEBUG_MODULE_USER_MODE,
-    DEBUG_OUTCTL_THIS_CLIENT, DEBUG_OUTPUT_NORMAL, DEBUG_PROC_DESC_NO_COMMAND_LINE,
-    DEBUG_PROC_DESC_NO_MTS_PACKAGES, DEBUG_PROC_DESC_NO_PATHS, DEBUG_PROC_DESC_NO_SERVICES,
-    DEBUG_PROC_DESC_NO_SESSION_ID, DEBUG_PROC_DESC_NO_USER_NAME, DEBUG_REGISTER_DESCRIPTION,
-    DEBUG_REGISTER_SUB_REGISTER, DEBUG_SCOPE_GROUP_ALL, DEBUG_SPECIFIC_FILTER_PARAMETERS,
-    DEBUG_STACK_FRAME, DEBUG_STACK_FRAME_EX, DEBUG_STATUS_BREAK, DEBUG_STATUS_GO,
-    DEBUG_STATUS_GO_HANDLED, DEBUG_STATUS_GO_NOT_HANDLED, DEBUG_STATUS_MASK,
+    DEBUG_INTERRUPT_ACTIVE, DEBUG_INTERRUPT_PASSIVE, DEBUG_KERNEL_SMALL_DUMP,
+    DEBUG_LAST_EVENT_INFO_EXCEPTION, DEBUG_MODNAME_SYMBOL_FILE, DEBUG_MODULE_PARAMETERS,
+    DEBUG_MODULE_USER_MODE, DEBUG_OUTCTL_THIS_CLIENT, DEBUG_OUTPUT_NORMAL,
+    DEBUG_PROC_DESC_NO_COMMAND_LINE, DEBUG_PROC_DESC_NO_MTS_PACKAGES, DEBUG_PROC_DESC_NO_PATHS,
+    DEBUG_PROC_DESC_NO_SERVICES, DEBUG_PROC_DESC_NO_SESSION_ID, DEBUG_PROC_DESC_NO_USER_NAME,
+    DEBUG_REGISTER_DESCRIPTION, DEBUG_REGISTER_SUB_REGISTER, DEBUG_SCOPE_GROUP_ALL,
+    DEBUG_SPECIFIC_FILTER_PARAMETERS, DEBUG_STACK_FRAME, DEBUG_STACK_FRAME_EX, DEBUG_STATUS_BREAK,
+    DEBUG_STATUS_GO, DEBUG_STATUS_GO_HANDLED, DEBUG_STATUS_GO_NOT_HANDLED, DEBUG_STATUS_MASK,
     DEBUG_STATUS_NO_CHANGE, DEBUG_STATUS_NO_DEBUGGEE, DEBUG_STATUS_REVERSE_GO,
     DEBUG_STATUS_REVERSE_STEP_BRANCH, DEBUG_STATUS_REVERSE_STEP_INTO,
     DEBUG_STATUS_REVERSE_STEP_OVER, DEBUG_STATUS_STEP_BRANCH, DEBUG_STATUS_STEP_INTO,
@@ -578,10 +578,21 @@ impl InterruptHandle {
     ///
     /// Returns as soon as the request is lodged, not when the engine acts on it: a long command
     /// polls for the flag exactly as it does for a human's Ctrl+Break, so the operation ends at
-    /// its next poll and its own caller is who observes that. Two limits carry over from the
-    /// engine, both of them properties of `SetInterrupt` rather than of this: a command that never
-    /// polls is not reached, and neither is a live-kernel wait whose target has not yet connected
-    /// (see [`Bound::Watchdog`]).
+    /// its next poll and its own caller is who observes that. Three limits carry over from the
+    /// engine, all of them properties of `SetInterrupt` rather than of this: a command that never
+    /// polls is not reached, nor is a live-kernel wait whose target has not yet connected (see
+    /// [`Bound::Watchdog`]), nor a symbol download before the engine has received its next 4 KB.
+    /// That took 7 s at 500 bytes a second. Where nothing more comes, the engine gives up by itself
+    /// after about 30 s.
+    ///
+    /// **Engine 10.0.26100 hears no break while it downloads symbols**, in a command either. It is
+    /// the one that Windows and the SDK have, and there a call is held until the file is whole or
+    /// the engine gives up. 10.0.29617, which WinDbg has, does hear one. Measured 2027-01-01 on
+    /// ARM64.
+    ///
+    /// **Another kind of break follows every 200 ms** until the operation it is filed against has
+    /// read it or is over, except on a live kernel. One kind is not always enough: see
+    /// [`Self::issue`].
     ///
     /// **Delivery is engine-wide and attribution is scoped, and they are different questions.**
     /// `SetInterrupt` stops whatever is inside `WaitForEvent` — it carries no notion of an
@@ -615,14 +626,36 @@ impl InterruptHandle {
         // Delivered before it is recorded, which the lock makes safe and which the old ordering
         // could not afford: nothing can observe the interim state, so a `SetInterrupt` that fails
         // records nothing rather than leaving an operation to report a break that was never sent.
-        self.issue(&scope)?;
+        self.issue(&mut scope, DEBUG_INTERRUPT_ACTIVE)?;
         match against {
             Some(operation) => {
-                scope.record(operation);
+                if !scope.is_asked(operation) {
+                    let again = scope.passive.then(|| self.ask_again(operation));
+                    scope.record(operation, again);
+                }
                 Ok(BreakRequest::Raised { operation })
             }
             None => Ok(BreakRequest::NothingRunning),
         }
+    }
+
+    /// Sends a passive break every [`WATCHDOG_REPEAT`] while `operation` is what the engine is in and
+    /// has not read that it was asked to stop: see [`Self::issue`].
+    fn ask_again(&self, operation: OperationId) -> Watchdog {
+        let handle = Self {
+            control: self.control.clone(),
+            state: Arc::clone(&self.state),
+        };
+        Watchdog::arm(WATCHDOG_REPEAT, move |_| {
+            let mut scope = handle
+                .state
+                .breaks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if scope.is_asked(operation) && scope.innermost() == Some(operation) {
+                let _ = handle.issue(&mut scope, DEBUG_INTERRUPT_PASSIVE);
+            }
+        })
     }
 
     /// Breaks the engine out **without** recording a request against anything — this crate's own
@@ -635,21 +668,45 @@ impl InterruptHandle {
     /// [`WaitOutcome::Deadline`] and [`WaitOutcome::OnRequest`] are read from different places and
     /// cannot be confused for one another.
     ///
-    /// None is issued while they are held back. The watchdog tries again until it is disarmed.
-    fn break_in_only(&self) -> Result<(), DbgEngError> {
-        self.issue(&self.state.breaks.lock().unwrap_or_else(|e| e.into_inner()))
+    /// None is issued while they are held back. The watchdog tries again until it is disarmed, and
+    /// says so in `again`.
+    fn break_in_only(&self, again: bool) -> Result<(), DbgEngError> {
+        let mut scope = self.state.breaks.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = self.issue(&mut scope, DEBUG_INTERRUPT_ACTIVE);
+        if again && scope.passive {
+            let _ = self.issue(&mut scope, DEBUG_INTERRUPT_PASSIVE);
+        }
+        sent
     }
 
-    /// Issues a break to the engine, unless they are held back.
-    fn issue(&self, scope: &BreakScope) -> Result<(), DbgEngError> {
+    /// Issues one kind of break to the engine, unless they are held back.
+    ///
+    /// **An active one asks a running target to stop, and that does not end every wait.** Where a run,
+    /// a step, a seek or an open lands, the engine looks up symbols, and can wait for a symbol server
+    /// while it still counts the target as running. It has stopped by then, and the wait goes on. A
+    /// passive one is what the wait looks for. Measured on ARM64, engine 10.0.29617.1000, with a
+    /// server that sent a PDB at 20 KB a second, on recordings and on a launched program: active
+    /// breaks every 200 ms ended none within 8 s, and a passive one each within 0.2 s. A passive one
+    /// alone ends no run of a recording.
+    ///
+    /// **So an active one is sent first, and a passive one where that has ended nothing.** Most
+    /// operations end at the first, and what it does to them is what it always did.
+    ///
+    /// **A host's active one is sent once.** On a live program each starts a thread in it that stops
+    /// it, whether or not an earlier one has: a program that took 4.8 s to stop, for want of processor
+    /// time, stopped 22 times more when it was run on. A deadline's is sent again all the same. It can
+    /// have been lost before the wait had begun, and then nobody else would end that.
+    ///
+    /// **No passive one is sent to a live kernel**, where neither the wait nor the break was measured.
+    fn issue(&self, scope: &mut BreakScope, kind: u32) -> Result<(), DbgEngError> {
         if scope.held > 0 {
             return Ok(());
         }
-        unsafe { self.control.SetInterrupt(DEBUG_INTERRUPT_ACTIVE) }.map_err(|source| {
-            DbgEngError::Context {
-                operation: "requesting a debugger interrupt".into(),
-                source,
-            }
+        #[cfg(test)]
+        scope.sent.push(kind);
+        unsafe { self.control.SetInterrupt(kind) }.map_err(|source| DbgEngError::Context {
+            operation: "requesting a debugger interrupt".into(),
+            source,
         })
     }
 }
@@ -1170,7 +1227,7 @@ impl Arrivals {
 /// Nothing here is clever. `running` is a stack because operations **nest** — a kernel attach's
 /// `absorb_initial_break_artifact` runs an `execute_and_wait` inside
 /// [`DebugEngine::wait_for_kernel_break_in`], which is the case a single slot silently got wrong
-/// and a `bool` could not have expressed at all. `asked` is a set for the same reason: with an
+/// and a `bool` could not have expressed at all. `asked` holds several for the same reason: with an
 /// outer operation asked and an inner one begun since, two requests are outstanding at once.
 #[derive(Debug, Default)]
 struct BreakScope {
@@ -1179,15 +1236,23 @@ struct BreakScope {
     /// The operations the engine is inside, outermost first. Empty between operations.
     running: Vec<OperationId>,
     /// Operations a host has asked to break, and that have not yet accounted for it. An entry
-    /// leaves when its operation takes it, or when that operation ends without having.
-    asked: std::collections::BTreeSet<OperationId>,
+    /// leaves when its operation takes it, or when that operation ends without having. With it goes
+    /// what asks again, where something does: see [`InterruptHandle::ask_again`].
+    asked: std::collections::BTreeMap<OperationId, Option<Watchdog>>,
     /// How many [`HeldBreaks`] there are. While there is one, no break is issued to the engine.
     held: u32,
+    /// Whether passive breaks are sent to the target there was when the last operation was opened.
+    /// See [`InterruptHandle::issue`].
+    passive: bool,
+    /// The kinds of break that were issued, in order.
+    #[cfg(test)]
+    sent: Vec<u32>,
 }
 
 impl BreakScope {
     /// Opens an operation and returns its id.
-    fn begin(&mut self) -> OperationId {
+    fn begin(&mut self, passive: bool) -> OperationId {
+        self.passive = passive;
         self.minted += 1;
         let id = OperationId(self.minted);
         self.running.push(id);
@@ -1200,12 +1265,13 @@ impl BreakScope {
     }
 
     /// Files a request against `operation`.
-    fn record(&mut self, operation: OperationId) {
-        self.asked.insert(operation);
+    fn record(&mut self, operation: OperationId, again: Option<Watchdog>) {
+        self.asked.insert(operation, again);
     }
 
-    /// Takes the request filed against `operation`, if any.
-    fn take(&mut self, operation: OperationId) -> bool {
+    /// Takes the request filed against `operation`, if any. What is in it is to be dropped once
+    /// this is unlocked: the thread of a [`Watchdog`] can be waiting for the lock, and is joined.
+    fn take(&mut self, operation: OperationId) -> Option<Option<Watchdog>> {
         self.asked.remove(&operation)
     }
 
@@ -1213,10 +1279,11 @@ impl BreakScope {
     /// crate's own that wants to stop between steps, and must still leave the request for
     /// [`Operation::cut_short_by`] to take and report.
     fn is_asked(&self, operation: OperationId) -> bool {
-        self.asked.contains(&operation)
+        self.asked.contains_key(&operation)
     }
 
-    /// Closes `operation`, and answers whether it left a request unread.
+    /// Closes `operation`, and answers the request it left unread, if any, which is to be dropped
+    /// as [`Self::take`] says.
     ///
     /// By id rather than by popping, so an out-of-order close cannot leave a stale id behind for a
     /// later request to be filed against. Guards are lexical here and nesting is two deep, so this
@@ -1224,9 +1291,9 @@ impl BreakScope {
     ///
     /// The answer matters because a request nobody read is one the engine is still holding: see
     /// [`Operation::drop`].
-    fn end(&mut self, operation: OperationId) -> bool {
+    fn end(&mut self, operation: OperationId) -> Option<Option<Watchdog>> {
         self.running.retain(|running| *running != operation);
-        self.asked.remove(&operation)
+        self.take(operation)
     }
 }
 
@@ -1256,12 +1323,14 @@ impl Operation<'_> {
     /// Taken and not read, because the request belongs to this operation: left standing it would
     /// be charged to whatever ran next, which is #135 half B.
     fn took_break_request(&self) -> bool {
-        self.engine
+        let taken = self
+            .engine
             .state
             .breaks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take(self.id)
+            .take(self.id);
+        taken.is_some()
     }
 
     /// Whether a host has asked this operation to break, **without taking the request** — see
@@ -1319,7 +1388,8 @@ impl Drop for Operation<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .end(self.id);
-        if unread {
+        if let Some(again) = unread {
+            drop(again);
             let _ = self.engine.interrupted();
         }
     }
@@ -1328,9 +1398,14 @@ impl Drop for Operation<'_> {
 /// How often a watchdog past its deadline raises the break again.
 ///
 /// One `SetInterrupt` is a request, not a guarantee: the engine acts on it at its next poll, and a
-/// busy operation can be between polls when it arrives. Repeating costs one call on a path that
-/// has already given up on the deadline.
+/// busy operation can be between polls when it arrives. What repeating costs a live program is at
+/// [`InterruptHandle::issue`].
 const WATCHDOG_REPEAT: Duration = Duration::from_millis(200);
+
+/// How long one try to put a replay back may take before it is broken into, and how many there
+/// are. See [`DebugEngine::rewind_replay`].
+const REWIND_BOUND_MS: u32 = 3_000;
+const REWIND_TRIES: u32 = 3;
 
 /// A thread that Ctrl+Breaks an operation once a deadline passes — and that stops **the moment**
 /// it is disarmed, rather than at the end of a poll interval.
@@ -1345,6 +1420,7 @@ const WATCHDOG_REPEAT: Duration = Duration::from_millis(200);
 ///
 /// The break itself is a closure rather than an [`InterruptHandle`], which is what lets the
 /// behaviour be tested without a debuggee: the unit tests below arm one over a counter.
+#[derive(Debug)]
 struct Watchdog {
     /// Set by [`Self::disarm`] and read by the thread; the condvar is what wakes it to see that.
     disarmed: Arc<(Mutex<bool>, Condvar)>,
@@ -1356,11 +1432,11 @@ struct Watchdog {
 
 impl Watchdog {
     /// Arms a watchdog that calls `on_deadline` once `deadline` has passed, and again every
-    /// [`WATCHDOG_REPEAT`] until it is disarmed.
+    /// [`WATCHDOG_REPEAT`] until it is disarmed, with whether it is called again.
     ///
     /// A zero `deadline` fires immediately, which is what a caller asking for no time at all
     /// means; a caller wanting *no bound* does not arm one.
-    fn arm(deadline: Duration, on_deadline: impl Fn() + Send + 'static) -> Self {
+    fn arm(deadline: Duration, on_deadline: impl Fn(bool) + Send + 'static) -> Self {
         let disarmed = Arc::new((Mutex::new(false), Condvar::new()));
         let fired = Arc::new(AtomicBool::new(false));
         let woken = Arc::clone(&disarmed);
@@ -1394,8 +1470,7 @@ impl Watchdog {
                 // A spurious wake-up lands here too, and is harmless: the deadline decides,
                 // not the fact of having woken.
                 if start.elapsed() >= deadline {
-                    on_deadline();
-                    raised.store(true, Ordering::SeqCst);
+                    on_deadline(raised.swap(true, Ordering::SeqCst));
                 }
             }
         });
@@ -3882,14 +3957,14 @@ pub struct Instruction {
 /// [`MemoryRead`] report theirs.
 #[derive(Debug, Clone)]
 pub struct Disassembly {
-    /// The instructions decoded, in address order, up to where the walk stopped. Shorter than the
-    /// `count` asked for whenever [`Self::cut_short`] is `Some` — and possibly also when it is
-    /// `None`, a run into unmapped memory or data ending the walk with no interruption, which is
-    /// the same short answer [`DebugEngine::disassemble`] gives.
+    /// The instructions decoded, in address order, up to where the walk stopped. They can be fewer
+    /// than the `count` asked for when [`Self::cut_short`] is `None` as well, a run into unmapped
+    /// memory or data ending the walk with no interruption, which is the same short answer
+    /// [`DebugEngine::disassemble`] gives.
     pub instructions: Vec<Instruction>,
     /// `None` when the walk ran to `count` or to the end of what could be disassembled. `Some` is a
     /// deadline or a host request, and means the function very likely continues past the last
-    /// instruction here.
+    /// instruction here. That one's text can lack a name, if the engine was looking it up.
     pub cut_short: Option<Interruption>,
 }
 
@@ -4608,11 +4683,10 @@ fn split_instruction(address: u64, line: &str, set: InstructionSet) -> Instructi
 ///
 /// `render_line` renders the instruction at an address and reports the engine's own next address
 /// beside it; `halt` is asked **before each line**, so a walk stops between two renderings rather
-/// than inside one. That "before each" is the whole of the bound and the whole of its limit: a
-/// single `IDebugControl::Disassemble` renders one line, which resolves the symbols in it, which on
-/// a cold module is a fetch from a symbol server — and nothing here runs between the start of that
-/// call and its return. See [`DebugEngine::disassemble_bounded`] for why that residual is one line
-/// and why it needs no answer about `SetInterrupt`.
+/// than inside one. A single `IDebugControl::Disassemble` renders one line, which resolves the
+/// symbols in it, which on a cold module is a fetch from a symbol server — and nothing here runs
+/// between the start of that call and its return. Ending that one is
+/// [`DebugEngine::disassemble_bounded`]'s.
 fn disassemble_lines(
     address: u64,
     count: usize,
@@ -5858,13 +5932,29 @@ impl DebugEngine {
     /// [`Self::execute_and_wait`] inside it, and that inner operation used to clear the outer one's
     /// request as it opened.
     fn begin_operation(&self) -> Operation<'_> {
+        // Read here, as the thread that issues a break is not the engine's. The engine has it as
+        // soon as a launch, an attach or a kernel's dial is begun.
+        let passive = self
+            .debuggee_type()
+            .is_ok_and(|kind| !kind.is_live_kernel());
         let id = self
             .state
             .breaks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .begin();
+            .begin(passive);
         Operation { engine: self, id }
+    }
+
+    /// A watchdog that breaks into whatever the engine is doing once `timeout_ms` has passed.
+    /// `None` for zero, which is no bound.
+    fn break_after(&self, timeout_ms: u32) -> Option<Watchdog> {
+        (timeout_ms > 0).then(|| {
+            let handle = self.interrupt_handle();
+            Watchdog::arm(Duration::from_millis(u64::from(timeout_ms)), move |again| {
+                let _ = handle.break_in_only(again);
+            })
+        })
     }
 
     /// Holds back every break until the guard is dropped, a deadline's and a host's alike, for
@@ -6137,12 +6227,7 @@ impl DebugEngine {
     ) -> Result<Bounded<T>, DbgEngError> {
         let operation = self.begin_operation();
         self.drain_an_unowned_break(Some(operation.id));
-        let watchdog = (timeout_ms > 0).then(|| {
-            let handle = self.interrupt_handle();
-            Watchdog::arm(Duration::from_millis(u64::from(timeout_ms)), move || {
-                let _ = handle.break_in_only();
-            })
-        });
+        let watchdog = self.break_after(timeout_ms);
         let result = call();
         let by_watchdog = watchdog.is_some_and(Watchdog::disarm);
         let cut_short = operation.cut_short_by(by_watchdog, timeout_ms);
@@ -7928,12 +8013,7 @@ impl DebugEngine {
         // returns instead of hanging the engine thread. Mirrors [`Bound::Watchdog`], which is the
         // same arrangement around a wait rather than around an `Execute` -- `break_in_only`
         // included, so the deadline is not also filed as a request against this operation.
-        let watchdog = (timeout_ms > 0).then(|| {
-            let handle = self.interrupt_handle();
-            Watchdog::arm(Duration::from_millis(u64::from(timeout_ms)), move || {
-                let _ = handle.break_in_only();
-            })
-        });
+        let watchdog = self.break_after(timeout_ms);
 
         let result = unsafe {
             self.control
@@ -8111,7 +8191,7 @@ impl DebugEngine {
                 // representations is what every classify site used to have to reconcile.
                 let watchdog = Watchdog::arm(
                     Duration::from_millis(u64::from(timeout_ms)),
-                    move || {
+                    move |again| {
                         if matches!(bound, Bound::WatchdogExit(_)) {
                             // SetInterrupt remains the only off-thread DbgEng call.
                             let _ = unsafe {
@@ -8120,7 +8200,7 @@ impl DebugEngine {
                                 )
                             };
                         } else {
-                            let _ = handle.break_in_only();
+                            let _ = handle.break_in_only(again);
                         }
                     },
                 );
@@ -8135,6 +8215,11 @@ impl DebugEngine {
         };
         // Taken whatever the outcome, so nothing this operation was asked for outlives it.
         let asked = operation.took_break_request();
+        if by_watchdog || asked {
+            // Nor does the break itself. One that ended what the engine looked up where the target
+            // had stopped, and not the wait, is still pending.
+            let _ = self.interrupted();
+        }
         if by_watchdog {
             return Ok(WaitOutcome::Deadline);
         }
@@ -8784,12 +8869,7 @@ impl DebugEngine {
         // After the open, so a request arriving from here on is filed against this reload; see the
         // doc, and the helper for why an enclosing operation's break is left alone.
         self.drain_an_unowned_break(Some(operation.id));
-        let watchdog = (timeout_ms > 0).then(|| {
-            let handle = self.interrupt_handle();
-            Watchdog::arm(Duration::from_millis(u64::from(timeout_ms)), move || {
-                let _ = handle.break_in_only();
-            })
-        });
+        let watchdog = self.break_after(timeout_ms);
         let result = unsafe {
             self.symbols
                 .Reload(PCSTR::from_raw(args.as_ptr() as *const u8))
@@ -9795,6 +9875,9 @@ impl DebugEngine {
     /// **And no thread is chosen to read it.** [`Self::settle`] takes its mark when the engine has
     /// been told to run. It refuses to choose one then (`0x8000FFFF`), and still answers all that is
     /// read here as it did before.
+    ///
+    /// A break that is pending, or comes meanwhile, fails the read. So it is made again with breaks
+    /// held back, and one that an operation was asked for is sent again after that.
     fn replay_mark(&self) -> ReplayMark {
         if !self.is_a_replay() {
             return ReplayMark::NotAReplay;
@@ -9810,7 +9893,18 @@ impl DebugEngine {
                 chosen: Box::new(self.chosen()?),
             })
         };
-        read().unwrap_or(ReplayMark::Unread)
+        let mark = read().or_else(|_| {
+            let held = self.hold_breaks();
+            let mark = read();
+            drop(held);
+            let handle = self.interrupt_handle();
+            let mut scope = self.state.breaks.lock().unwrap_or_else(|e| e.into_inner());
+            if !scope.asked.is_empty() {
+                let _ = handle.issue(&mut scope, DEBUG_INTERRUPT_ACTIVE);
+            }
+            mark
+        });
+        mark.unwrap_or(ReplayMark::Unread)
     }
 
     /// Puts a replay whose run was cut short back where the run started, and says where it ended
@@ -9824,6 +9918,10 @@ impl DebugEngine {
     ///
     /// Measured: the travel leaves the engine at a break (`DEBUG_STATUS_BREAK`), so there is
     /// nothing to pump after it, and takes about 1.5 ms on the traces it was measured on.
+    ///
+    /// It is a seek like any other, which can wait for symbols where it lands and which a break
+    /// fails. So each try has a bound of its own and starts with no break pending, and there are
+    /// [`REWIND_TRIES`].
     fn rewind_replay(&self, mark: ReplayMark) -> Option<ReplayLanding> {
         let (object, position, thread, chosen) = match mark {
             ReplayMark::NotAReplay => return None,
@@ -9840,19 +9938,31 @@ impl DebugEngine {
                 chosen,
             } => (object, position, thread, chosen),
         };
-        let sought = call_model_method(&object, "SeekTo");
-        let now = self.ttd_position().ok().flatten();
-        // The seek chose the thread it came to, in its innermost frame.
-        let on = self.current_thread_system_id().ok();
-        let back = sought.is_ok() && now == Some(position) && on == Some(thread);
-        if back && self.choose(&chosen).is_ok() {
-            Some(ReplayLanding::Rewound { to: position })
-        } else {
-            Some(ReplayLanding::NotRewound {
-                from: Some(position),
-                left_at: now,
-            })
+        // Both can wait for symbols, and a break that ends such a wait may be pending after it.
+        let bounded = |travel: &dyn Fn() -> bool| {
+            // One that is pending is for what was done before, and would fail this.
+            let _ = self.interrupted();
+            let watchdog = self.break_after(REWIND_BOUND_MS);
+            let done = travel();
+            drop(watchdog);
+            let _ = self.interrupted();
+            done
+        };
+        let mut left_at = None;
+        for _ in 0..REWIND_TRIES {
+            let sought = bounded(&|| call_model_method(&object, "SeekTo").is_ok());
+            left_at = self.ttd_position().ok().flatten();
+            let on = self.current_thread_system_id().ok();
+            // The seek chose the thread it came to, in its innermost frame.
+            let back = sought && left_at == Some(position) && on == Some(thread);
+            if back && bounded(&|| self.choose(&chosen).is_ok()) {
+                return Some(ReplayLanding::Rewound { to: position });
+            }
         }
+        Some(ReplayLanding::NotRewound {
+            from: Some(position),
+            left_at,
+        })
     }
 
     /// The current instruction pointer, read typed via `IDebugRegisters` (no text parse).
@@ -10547,24 +10657,15 @@ impl DebugEngine {
     /// [`InterruptHandle::interrupt`] is read between instructions, so a thousand-instruction walk
     /// over a cold module is no longer a call nobody can stop.
     ///
-    /// # Why this bounds the loop and not the call, like [`Self::read_memory_bounded`]
+    /// # What bounds it
     ///
-    /// Each instruction is one `IDebugControl::Disassemble`, which renders a line — and rendering
-    /// resolves the symbols in it, so a module with deferred symbols can send that one call to a
-    /// symbol server. `Disassemble` is a direct engine call, not an `Execute` or a `WaitForEvent`,
-    /// and Microsoft documents no interrupt polling in it; whether a watchdog's `SetInterrupt`
-    /// reaches one in progress is the question [`Self::read_memory_bounded`] left open for
-    /// `ReadVirtual`, for want of a live kernel behind a link slow enough for a call to sit in.
-    ///
-    /// So the bound here is one this crate can keep without that answer, and it is the same move:
-    /// the loop over lines is split exactly as [`read_chunked`]'s loop over pages is, and the
-    /// deadline is checked before each one. **What the bound does not reach is one line** — a
-    /// single `Disassemble` blocked loading a symbol runs to its own completion, nothing lying
-    /// between its start and its return. That residual is the honest shape of it, and it is the
-    /// whole of what dbgscope#149 is about: a thousand-instruction function no longer spends a
-    /// thousand symbol loads past the deadline, only the one it was inside when the clock ran out.
-    /// A caller that needs even that one bounded wants the `SetInterrupt` question settled first,
-    /// which needs the link above.
+    /// The deadline is checked before each line, as [`read_chunked`] checks it before each page, so
+    /// a thousand-instruction function does not spend a thousand symbol loads past it. And it breaks
+    /// into the line that is under way: that is one `IDebugControl::Disassemble`, which resolves the
+    /// symbols in it, so a module with deferred ones can send it to a symbol server. Microsoft
+    /// documents no interrupt polling there, but a break did end one that waited for a PDB at 20 KB a
+    /// second, within 0.2 s, and the line came back without the name. Measured 2027-01-01 on a
+    /// recording, and not every engine does it: see [`InterruptHandle::interrupt`].
     pub fn disassemble_bounded(
         &self,
         address: u64,
@@ -10579,32 +10680,32 @@ impl DebugEngine {
         let deadline = (budget_ms > 0)
             .then(|| Instant::now().checked_add(Duration::from_millis(u64::from(budget_ms))))
             .flatten();
+        let watchdog = self.break_after(budget_ms);
         let disassembly = disassemble_lines(
             address,
             count,
             set,
             || {
                 // The deadline is asked first, so the one caller who is both out of time and being
-                // asked to stop is told the thing it can act on. A request left unread here stays
-                // filed against this operation, and `Operation::drop` discards it and drains the
-                // engine's pending break.
+                // asked to stop is told the thing it can act on.
                 if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     return Some(Interruption::Deadline {
                         after_ms: budget_ms,
                     });
                 }
                 operation
-                    .took_break_request()
+                    .break_requested()
                     .then_some(Interruption::OnRequest)
             },
             |at| self.render_line(at),
-        )?;
-        // A request this walk *took* is this walk's to account for, so the `SetInterrupt` behind it
-        // is drained here rather than left pending to break into whatever runs next — the same
-        // policy, at the same point in it, as the bounded read and command paths.
-        if disassembly.cut_short == Some(Interruption::OnRequest) {
+        );
+        let by_watchdog = watchdog.is_some_and(Watchdog::disarm);
+        let cut_short = operation.cut_short_by(by_watchdog, budget_ms);
+        if cut_short.is_some() {
             let _ = self.interrupted();
         }
+        let mut disassembly = disassembly?;
+        disassembly.cut_short = disassembly.cut_short.or(cut_short);
         Ok(disassembly)
     }
 
@@ -11326,12 +11427,7 @@ impl DebugEngine {
                 // invisible to this resolve, which is what the clear that used to stand here was
                 // for -- and, unlike the clear, it cannot erase one still on its way.
                 let operation = self.begin_operation();
-                let watchdog = (timeout_ms > 0).then(|| {
-                    let handle = self.interrupt_handle();
-                    Watchdog::arm(Duration::from_millis(u64::from(timeout_ms)), move || {
-                        let _ = handle.break_in_only();
-                    })
-                });
+                let watchdog = self.break_after(timeout_ms);
                 let result = unsafe {
                     breakpoint
                         .breakpoint
@@ -14360,22 +14456,25 @@ mod tests {
         // came next -- the "erased or left standing" pair, from the other end.
         assert_eq!(scope.innermost(), None, "an idle scope named an operation");
 
-        let first = scope.begin();
+        let first = scope.begin(false);
         assert_eq!(scope.innermost(), Some(first));
-        scope.record(first);
-        assert!(scope.take(first), "the operation asked for did not see it");
+        scope.record(first, None);
         assert!(
-            !scope.take(first),
+            scope.take(first).is_some(),
+            "the operation asked for did not see it"
+        );
+        assert!(
+            scope.take(first).is_none(),
             "a request was taken twice, so it could be charged to two operations"
         );
 
         // The successor sees nothing of its predecessor's, which is what makes the clear at each
         // operation's head unnecessary rather than merely absent.
-        scope.record(first);
+        scope.record(first, None);
         scope.end(first);
-        let second = scope.begin();
+        let second = scope.begin(false);
         assert!(
-            !scope.take(second),
+            scope.take(second).is_none(),
             "a request filed against {first:?} was answered for {second:?}"
         );
         scope.end(second);
@@ -14397,17 +14496,17 @@ mod tests {
     #[test]
     fn test_a_nested_operation_does_not_take_its_parents_request() {
         let mut scope = BreakScope::default();
-        let outer = scope.begin();
-        scope.record(outer);
+        let outer = scope.begin(false);
+        scope.record(outer, None);
 
-        let inner = scope.begin();
+        let inner = scope.begin(false);
         assert_eq!(
             scope.innermost(),
             Some(inner),
             "a break raised now would stop the inner operation, so it must be filed against it"
         );
         assert!(
-            !scope.take(inner),
+            scope.take(inner).is_none(),
             "the inner operation was handed the outer one's request"
         );
 
@@ -14418,7 +14517,7 @@ mod tests {
             "the outer operation did not resume when the inner one ended"
         );
         assert!(
-            scope.take(outer),
+            scope.take(outer).is_some(),
             "the outer operation's request did not survive an inner operation"
         );
         scope.end(outer);
@@ -14446,7 +14545,7 @@ mod tests {
                 .breaks
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
-                .record(operation.id);
+                .record(operation.id, None);
             // Deliberately not taken: an operation that ends without reading its request is the
             // ordinary case on the paths where a break arrives too late to end anything.
         }
@@ -14526,13 +14625,13 @@ mod tests {
         let e = DebugEngine::new();
         let handle = e.interrupt_handle();
         let operation = e.begin_operation();
-        let refused = || handle.break_in_only().is_err() && handle.interrupt().is_err();
+        let refused = || handle.break_in_only(false).is_err() && handle.interrupt().is_err();
         assert!(refused(), "the engine took a break with no target");
         assert!(!operation.took_break_request());
 
         let held = e.hold_breaks();
         handle
-            .break_in_only()
+            .break_in_only(false)
             .expect("a deadline's break was issued");
         // The end of another guard inside this one lets none through.
         drop(e.hold_breaks());
@@ -14574,13 +14673,204 @@ mod tests {
         assert!(!pending(), "a break that was pending is still there");
         assert!(operation.took_break_request(), "and it is not filed");
 
-        handle.break_in_only().expect("the break failed");
+        handle.break_in_only(false).expect("the break failed");
         assert!(!pending(), "a break was issued while they were held back");
         drop(held);
-        handle.break_in_only().expect("the break failed");
+        handle.break_in_only(false).expect("the break failed");
         assert!(pending(), "breaks were still held back after the guard");
 
         drop(operation);
+        let _ = e.end_session();
+    }
+
+    /// **Which kinds of break are sent**: see [`InterruptHandle::issue`]. What the target is counts
+    /// from its first operation on, which a launch or an attach opens before it is there.
+    #[test]
+    #[cfg(not(miri))]
+    fn test_which_kinds_of_break_are_sent() {
+        let _debuggee = one_debuggee();
+        let e = DebugEngine::new();
+        let handle = e.interrupt_handle();
+        let scope = || e.state.breaks.lock().unwrap_or_else(|e| e.into_inner());
+        let passive = || {
+            drop(e.begin_operation());
+            scope().passive
+        };
+
+        let launch = e
+            .launch_process_begin("ping.exe -n 30 127.0.0.1")
+            .expect("the launch did not begin");
+        assert!(passive(), "a program that is being launched");
+        launch.wait().expect("launch failed");
+        assert!(passive(), "a launched program");
+
+        // A deadline's first break, one that it sends again, and a host's with what follows it.
+        let sent = |passive: bool| {
+            let operation = e.begin_operation();
+            scope().passive = passive;
+            let take = || std::mem::take(&mut scope().sent);
+            take();
+            handle.break_in_only(false).expect("the break failed");
+            let first = take();
+            handle.break_in_only(true).expect("the break failed");
+            let again = take();
+            handle.interrupt().expect("the break failed");
+            thread::sleep(WATCHDOG_REPEAT * 3);
+            let mut host = take();
+            host.dedup();
+            drop(operation);
+            [first, again, host]
+        };
+        let active = vec![DEBUG_INTERRUPT_ACTIVE];
+        let both = vec![DEBUG_INTERRUPT_ACTIVE, DEBUG_INTERRUPT_PASSIVE];
+        assert_eq!(sent(true), [active.clone(), both.clone(), both]);
+        assert_eq!(sent(false), [active.clone(), active.clone(), active]);
+        let _ = e.end_session();
+
+        // Nobody is at the other end, and nothing here waits for somebody.
+        let dial = e
+            .attach_kernel_begin(r"com:pipe,port=\\.\pipe\dbgscope-nobody,resets=0,reconnect")
+            .expect("the dial did not begin");
+        assert!(!passive(), "a live kernel");
+        drop(dial);
+        let _ = e.end_session();
+    }
+
+    /// **A host's break is followed by others until its operation has read it**, and by none while
+    /// another operation is running inside that one, which was not asked.
+    #[test]
+    #[cfg(not(miri))]
+    fn test_a_hosts_break_is_sent_again_until_it_is_read() {
+        let _debuggee = one_debuggee();
+        let e = DebugEngine::new();
+        e.launch_process("ping.exe -n 30 127.0.0.1")
+            .expect("launch failed");
+        // Reads the break that is pending, and drops it.
+        let pending = || e.interrupted().expect("GetInterrupt failed");
+        let a_while = || thread::sleep(WATCHDOG_REPEAT * 2);
+        let operation = e.begin_operation();
+        e.interrupt_handle().interrupt().expect("the break failed");
+        assert!(pending(), "the first was not sent");
+        a_while();
+        assert!(pending(), "it was not sent again");
+
+        let inner = e.begin_operation();
+        pending();
+        a_while();
+        assert!(
+            !pending(),
+            "it was sent again while another operation was running"
+        );
+        drop(inner);
+        a_while();
+        assert!(pending(), "it was not sent again after that one");
+
+        assert!(operation.took_break_request());
+        pending();
+        a_while();
+        assert!(!pending(), "it was sent again after it was read");
+
+        // Nor is one sent that was about to be when the request was read.
+        e.interrupt_handle().interrupt().expect("the break failed");
+        pending();
+        let mut scope = e.state.breaks.lock().unwrap_or_else(|e| e.into_inner());
+        a_while();
+        let read = scope.take(operation.id);
+        drop(scope);
+        assert!(read.is_some());
+        drop(read);
+        assert!(!pending(), "it was sent again as it was read");
+        drop(operation);
+        let _ = e.end_session();
+    }
+
+    /// **A wait leaves nothing of a break that came once the target had stopped.** A breakpoint's
+    /// callback breaks in here, as the target has stopped and the wait goes on while it runs.
+    #[test]
+    #[cfg(not(miri))]
+    fn test_a_wait_leaves_nothing_of_a_break_that_came_where_the_target_stopped() {
+        let _debuggee = one_debuggee();
+        let e = DebugEngine::new();
+        e.launch_process("ping.exe -n 30 127.0.0.1")
+            .expect("launch failed");
+        let entry = e
+            .evaluate_masm_bounded("@$exentry", 5_000)
+            .expect("could not read the entry point")
+            .value
+            .expect("the entry point has a value")
+            .value;
+        let handle = e.interrupt_handle();
+        e.set_breakpoint_callback(Box::new(move |_| {
+            handle.interrupt().expect("the break failed");
+            // Until a passive one has come too, which is pending at once.
+            thread::sleep(WATCHDOG_REPEAT * 2);
+            BreakpointAction::Break
+        }))
+        .expect("could not register the callback");
+        let run = e
+            .run_to_address(entry, 10_000)
+            .expect("run_to_address failed");
+        assert_eq!(run.outcome, RunToOutcome::Hit);
+        assert!(
+            !e.interrupted().expect("GetInterrupt failed"),
+            "the break is still pending"
+        );
+        let _ = e.end_session();
+    }
+
+    /// An excursion on a program that runs here is refused for what it is, before its body runs.
+    #[test]
+    #[cfg(not(miri))]
+    fn test_an_excursion_needs_a_recording() {
+        let _debuggee = one_debuggee();
+        let e = DebugEngine::new();
+        let excursion = || e.ttd_excursion(1_000, |_, _| unreachable!("the body ran"));
+        let refused = excursion().expect_err("there is no target");
+        assert!(matches!(refused, DbgEngError::NoDebuggee), "{refused}");
+
+        e.launch_process("ping.exe -n 30 127.0.0.1")
+            .expect("launch failed");
+        let refused = excursion().expect_err("the target is no recording");
+        assert!(matches!(refused, DbgEngError::NotAReplay), "{refused}");
+        let _ = e.end_session();
+    }
+
+    /// **A bounded disassembly says whether its deadline or a host ended it, and takes the break**,
+    /// which would otherwise reach whatever runs next.
+    #[test]
+    #[cfg(not(miri))]
+    fn test_a_bounded_disassembly_takes_the_break_that_ends_it() {
+        let _debuggee = one_debuggee();
+        let e = DebugEngine::new();
+        e.launch_process("ping.exe -n 30 127.0.0.1")
+            .expect("launch failed");
+        let at = e
+            .instruction_pointer()
+            .expect("could not read the instruction pointer");
+        // Far more than there is time for.
+        const COUNT: usize = 1_000_000;
+        let ended_by = |budget_ms| {
+            let listing = e
+                .disassemble_bounded(at, COUNT, budget_ms)
+                .expect("disassemble_bounded failed");
+            assert!(
+                !e.interrupted().expect("GetInterrupt failed"),
+                "the break is still pending"
+            );
+            assert!(listing.instructions.len() < COUNT);
+            listing.cut_short
+        };
+        assert_eq!(ended_by(50), Some(Interruption::Deadline { after_ms: 50 }));
+
+        let handle = e.interrupt_handle();
+        let host = std::thread::spawn(move || {
+            // Until there is an operation to ask.
+            while !matches!(handle.interrupt(), Ok(BreakRequest::Raised { .. })) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        assert_eq!(ended_by(0), Some(Interruption::OnRequest));
+        host.join().expect("interrupting thread panicked");
         let _ = e.end_session();
     }
 
@@ -17604,7 +17894,7 @@ mod tests {
         // Never fires when it is disarmed first, which is the half no handshake can be had for.
         let fires = Arc::new(AtomicU64::new(0));
         let counted = Arc::clone(&fires);
-        let watchdog = Watchdog::arm(Duration::from_secs(30), move || {
+        let watchdog = Watchdog::arm(Duration::from_secs(30), move |_| {
             counted.fetch_add(1, Ordering::SeqCst);
         });
         assert!(
@@ -17618,7 +17908,7 @@ mod tests {
         for _ in 0..ROUNDS {
             let fires = Arc::new(AtomicU64::new(0));
             let counted = Arc::clone(&fires);
-            let watchdog = Watchdog::arm(Duration::ZERO, move || {
+            let watchdog = Watchdog::arm(Duration::ZERO, move |_| {
                 counted.fetch_add(1, Ordering::SeqCst);
             });
             // The handshake: a zero deadline fires on the thread's first pass, so a count of one
@@ -17655,21 +17945,26 @@ mod tests {
     #[cfg(not(miri))]
     #[test]
     fn a_watchdog_past_its_deadline_keeps_raising_the_break() {
-        let fires = Arc::new(AtomicU64::new(0));
-        let counted = Arc::clone(&fires);
+        let raised = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&raised);
         // Zero means "no time at all", so the first raise is immediate.
-        let watchdog = Watchdog::arm(Duration::ZERO, move || {
-            counted.fetch_add(1, Ordering::SeqCst);
+        let watchdog = Watchdog::arm(Duration::ZERO, move |again| {
+            record.lock().unwrap().push(again);
         });
         thread::sleep(WATCHDOG_REPEAT * 3);
         assert!(
             watchdog.disarm(),
             "a watchdog past its deadline reported not firing"
         );
-        let fires = fires.load(Ordering::SeqCst);
+        let raised = raised.lock().unwrap();
         assert!(
-            fires >= 2,
-            "raised the break {fires} time(s) over three repeat intervals; it must repeat"
+            raised.len() >= 2,
+            "raised the break {} time(s) over three repeat intervals; it must repeat",
+            raised.len()
+        );
+        assert!(
+            !raised[0] && raised[1..].iter().all(|again| *again),
+            "only the first is not one raised again: {raised:?}"
         );
     }
 

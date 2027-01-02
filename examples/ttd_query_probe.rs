@@ -128,7 +128,8 @@ fn main() {
     {
         let buffer = call.parameters[1].expect("`WriteFile` takes no structure");
         println!("{copy} flag: buffer {buffer:#x}, written at {}", call.start);
-        let excursion = engine.ttd_excursion(|engine| walk_one_hop(engine, call.start, buffer));
+        let excursion =
+            engine.ttd_excursion(0, |engine, _| walk_one_hop(engine, call.start, buffer));
         println!("  landing: {:?}", excursion.map(|(_, landing)| landing));
     }
     println!("after: {:?}", engine.ttd_position());
@@ -151,7 +152,7 @@ fn main() {
             writes.map(|l| (l.total, l.complete))
         );
         let end = engine.ttd_lifetime().unwrap().1;
-        let none = engine.ttd_excursion(|engine| {
+        let none = engine.ttd_excursion(0, |engine, _| {
             engine.ttd_seek(end).expect("seek to the end");
             engine.ttd_previous_access(TtdAccessMask::WRITES, at, 1, BOUND_MS)
         });
